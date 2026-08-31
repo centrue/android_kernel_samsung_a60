@@ -64,7 +64,7 @@ import sys
 
 boot_path, kernel_path = sys.argv[1:]
 image_size = 67_108_864
-kernel_offset = 0x8000
+kernel_file_offset = 0x1000
 old_kernel_size = 12_288
 header = bytearray(image_size)
 header[:8] = b'ANDROID!'
@@ -73,7 +73,8 @@ struct.pack_into('<10I', header, 8,
                  0x01e00000, 4096, 1, 0x12345678)
 header[64:64 + len(b'synthetic-a6060-cmdline')] = b'synthetic-a6060-cmdline'
 header[0x200000:0x200008] = b'KEEP-ME!'
-header[kernel_offset:kernel_offset + old_kernel_size] = b'A' * old_kernel_size
+header[0x8000:0x8008] = b'LOADADDR'
+header[kernel_file_offset:kernel_file_offset + old_kernel_size] = b'A' * old_kernel_size
 with open(boot_path, 'wb') as stream:
     stream.write(header)
 with open(kernel_path, 'wb') as stream:
@@ -101,8 +102,9 @@ assert image[:8] == b'ANDROID!'
 fields = struct.unpack_from('<10I', image, 8)
 assert fields[0] == 4_097
 assert fields[1:] == (0x8000, 0, 0, 0, 0, 0x01e00000, 4096, 1, 0x12345678)
-assert image[0x8000:0x8000 + 4_097] == b'B' * 4_097
-assert image[0x8000 + 4_097:0x8000 + 12_288] == b'\0' * (12_288 - 4_097)
+assert image[0x1000:0x1000 + 4_097] == b'B' * 4_097
+assert image[0x1000 + 4_097:0x1000 + 12_288] == b'\0' * (12_288 - 4_097)
+assert image[0x8000:0x8008] == b'LOADADDR'
 assert image[0x200000:0x200008] == b'KEEP-ME!'
 assert image[64:64 + len(b'synthetic-a6060-cmdline')] == b'synthetic-a6060-cmdline'
 PY

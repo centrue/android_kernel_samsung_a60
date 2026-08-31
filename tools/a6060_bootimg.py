@@ -13,7 +13,7 @@ from pathlib import Path
 
 BOOT_MAGIC = b"ANDROID!"
 BOOT_SIZE = 67_108_864
-KERNEL_OFFSET = 0x8000
+KERNEL_LOAD_ADDRESS = 0x8000
 PAGE_SIZE = 4096
 HEADER_VERSION = 1
 
@@ -29,7 +29,12 @@ def read_header(image: bytes) -> tuple[int, tuple[int, ...]]:
         raise ValueError("input is not an Android boot image")
 
     fields = struct.unpack_from("<10I", image, 8)
-    kernel_size, _kernel_addr, ramdisk_size, _ramdisk_addr, second_size, _second_addr, _tags_addr, page_size, header_version, _os_version = fields
+    kernel_size, kernel_addr, ramdisk_size, _ramdisk_addr, second_size, _second_addr, _tags_addr, page_size, header_version, _os_version = fields
+    if kernel_addr != KERNEL_LOAD_ADDRESS:
+        raise ValueError(
+            f"boot kernel load address is 0x{kernel_addr:x}, "
+            f"expected 0x{KERNEL_LOAD_ADDRESS:x}"
+        )
     if page_size != PAGE_SIZE:
         raise ValueError(f"boot page size is {page_size}, expected {PAGE_SIZE}")
     if header_version != HEADER_VERSION:
@@ -40,7 +45,8 @@ def read_header(image: bytes) -> tuple[int, tuple[int, ...]]:
         raise ValueError("A6060 input must not contain a ramdisk or second component")
     if kernel_size == 0:
         raise ValueError("boot image has an empty kernel payload")
-    if KERNEL_OFFSET + align(kernel_size, page_size) > len(image):
+    kernel_file_offset = page_size
+    if kernel_file_offset + align(kernel_size, page_size) > len(image):
         raise ValueError("existing kernel payload exceeds the boot container")
     return kernel_size, fields
 
@@ -51,7 +57,8 @@ def inspect(path: Path) -> None:
     print(f"path={path}")
     print(f"size={len(image)}")
     print(f"magic={image[:8].decode('ascii', errors='replace')}")
-    print(f"kernel_offset=0x{KERNEL_OFFSET:x}")
+    print(f"kernel_file_offset=0x{fields[7]:x}")
+    print(f"kernel_load_address=0x{fields[1]:x}")
     print(f"kernel_size={kernel_size}")
     print(f"ramdisk_size={fields[2]}")
     print(f"second_size={fields[4]}")
@@ -66,14 +73,15 @@ def replace_kernel(input_path: Path, kernel_path: Path, output_path: Path) -> No
     if not kernel:
         raise ValueError("replacement kernel payload is empty")
 
-    new_kernel_end = KERNEL_OFFSET + align(len(kernel), fields[7])
-    old_kernel_end = KERNEL_OFFSET + align(old_kernel_size, fields[7])
+    kernel_file_offset = fields[7]
+    new_kernel_end = kernel_file_offset + align(len(kernel), fields[7])
+    old_kernel_end = kernel_file_offset + align(old_kernel_size, fields[7])
     clear_end = max(old_kernel_end, new_kernel_end)
     if clear_end > len(image):
         raise ValueError("replacement kernel payload exceeds the boot container")
 
-    image[KERNEL_OFFSET:clear_end] = b"\0" * (clear_end - KERNEL_OFFSET)
-    image[KERNEL_OFFSET : KERNEL_OFFSET + len(kernel)] = kernel
+    image[kernel_file_offset:clear_end] = b"\0" * (clear_end - kernel_file_offset)
+    image[kernel_file_offset : kernel_file_offset + len(kernel)] = kernel
     struct.pack_into("<I", image, 8, len(kernel))
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
