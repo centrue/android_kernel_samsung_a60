@@ -12,6 +12,11 @@ fail() {
 	failures=$((failures + 1))
 }
 
+if ! command -v rg >/dev/null 2>&1; then
+	printf 'FAIL: prerequisite command not found: rg\n' >&2
+	exit 2
+fi
+
 if [[ ! -f "$policy_file" ]]; then
 	fail "missing fs/crypto/policy.c"
 else
@@ -32,7 +37,7 @@ for hook in \
 	fscrypt_do_sha256 \
 	siphash_1u64 \
 	'EXPORT_SYMBOL(fscrypt_find_storage_type)'; do
-	if ! rg -qF --glob '*.[ch]' -- "$hook" "$repo_root/fs" "$repo_root/include" "$repo_root/crypto" 2>/dev/null; then
+	if ! rg -qF --glob '*.[ch]' -- "$hook" "$repo_root/fs" "$repo_root/include" "$repo_root/crypto"; then
 		fail "missing source-level hook: $hook"
 	fi
 done

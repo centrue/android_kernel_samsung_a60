@@ -15,6 +15,11 @@ fail() {
 	failures=$((failures + 1))
 }
 
+repo_files() {
+	find "$repo_root" -path "$repo_root/.git" -prune -o -type f -print |
+		LC_ALL=C sort
+}
+
 help_output=''
 help_status=0
 help_output=$(cd "$repo_root" && "$wrapper" --help 2>&1) || help_status=$?
@@ -25,7 +30,7 @@ for option in --clean --build --package; do
 		fail "--help must document $option"
 done
 
-before=$(find "$tmp_dir" -type f ! -path "$artifact_dir/*" -printf '%P\n' | sort)
+before=$(repo_files)
 build_status=0
 (
 	cd "$repo_root" || exit 1
@@ -34,9 +39,9 @@ build_status=0
 
 (( build_status != 0 )) ||
 	fail 'a build with a missing stock boot path must exit nonzero'
-after=$(find "$tmp_dir" -type f ! -path "$artifact_dir/*" -printf '%P\n' | sort)
+after=$(repo_files)
 [[ "$before" == "$after" ]] ||
-	fail 'the missing-input build must not create artifacts outside the selected artifact directory'
+	fail 'the missing-input build must not create files anywhere outside the selected artifact directory'
 
 if (( failures > 0 )); then
 	printf '%d build contract check(s) failed\n' "$failures" >&2
