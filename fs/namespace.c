@@ -31,8 +31,12 @@
 #ifdef CONFIG_RKP_NS_PROT
 #include <linux/slub_def.h>
 #endif
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+#include <linux/susfs_def.h>
+#endif
 #include "pnode.h"
 #include "internal.h"
+
 
 #ifdef CONFIG_RKP_NS_PROT
 #define KDP_MOUNT_SYSTEM "/system"
@@ -118,6 +122,43 @@ static DEFINE_SPINLOCK(mnt_vfsmnt_lock);
 #endif
 static int mnt_id_start = 0;
 static int mnt_group_start = 1;
+
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+extern bool susfs_is_current_ksu_domain(void);
+extern bool susfs_is_current_zygote_domain(void);
+
+#define CL_ZYGOTE_COPY_MNT_NS BIT(24)
+#define CL_COPY_MNT_NS BIT(25)
+
+static DEFINE_IDA(susfs_mnt_id_ida);
+static DEFINE_IDA(susfs_mnt_group_ida);
+static int susfs_mnt_id_start = DEFAULT_SUS_MNT_ID;
+static int susfs_mnt_group_start = DEFAULT_SUS_MNT_GROUP_ID;
+
+#ifdef CONFIG_RKP_NS_PROT
+#define SUSFS_VFSMNT(m) ((m)->mnt)
+#else
+#define SUSFS_VFSMNT(m) (&(m)->mnt)
+#endif
+#define SUSFS_MNT_ID_BACKUP(m) (SUSFS_VFSMNT(m)->susfs_mnt_id_backup)
+
+static int susfs_mnt_alloc_id(struct mount *mnt)
+{
+	int res;
+
+retry:
+	ida_pre_get(&susfs_mnt_id_ida, GFP_KERNEL);
+	spin_lock(&mnt_id_lock);
+	res = ida_get_new_above(&susfs_mnt_id_ida, susfs_mnt_id_start,
+			&mnt->mnt_id);
+	if (!res)
+		susfs_mnt_id_start = mnt->mnt_id + 1;
+	spin_unlock(&mnt_id_lock);
+	if (res == -EAGAIN)
+		goto retry;
+	return res;
+}
+#endif
 
 static struct hlist_head *mount_hashtable __read_mostly;
 static struct hlist_head *mountpoint_hashtable __read_mostly;
@@ -344,6 +385,28 @@ static int mnt_alloc_vfsmount(struct mount *mnt)
 static void mnt_free_id(struct mount *mnt)
 {
 	int id = mnt->mnt_id;
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	int backup = SUSFS_MNT_ID_BACKUP(mnt);
+
+	if (backup == DEFAULT_SUS_MNT_ID_FOR_KSU_PROC_UNSHARE)
+		return;
+	if (id >= DEFAULT_SUS_MNT_ID) {
+		spin_lock(&mnt_id_lock);
+		ida_remove(&susfs_mnt_id_ida, id);
+		if (susfs_mnt_id_start > id)
+			susfs_mnt_id_start = id;
+		spin_unlock(&mnt_id_lock);
+		return;
+	}
+	if (backup) {
+		spin_lock(&mnt_id_lock);
+		ida_remove(&mnt_id_ida, backup);
+		if (mnt_id_start > backup)
+			mnt_id_start = backup;
+		spin_unlock(&mnt_id_lock);
+		return;
+	}
+#endif
 	spin_lock(&mnt_id_lock);
 	ida_remove(&mnt_id_ida, id);
 	if (mnt_id_start > id)
@@ -359,6 +422,18 @@ static void mnt_free_id(struct mount *mnt)
 static int mnt_alloc_group_id(struct mount *mnt)
 {
 	int res;
+
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	if (mnt->mnt_id >= DEFAULT_SUS_MNT_ID) {
+		if (!ida_pre_get(&susfs_mnt_group_ida, GFP_KERNEL))
+			return -ENOMEM;
+		res = ida_get_new_above(&susfs_mnt_group_ida,
+				susfs_mnt_group_start, &mnt->mnt_group_id);
+		if (!res)
+			susfs_mnt_group_start = mnt->mnt_group_id + 1;
+		return res;
+	}
+#endif
 
 	if (!ida_pre_get(&mnt_group_ida, GFP_KERNEL))
 		return -ENOMEM;
@@ -378,6 +453,15 @@ static int mnt_alloc_group_id(struct mount *mnt)
 void mnt_release_group_id(struct mount *mnt)
 {
 	int id = mnt->mnt_group_id;
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	if (id >= DEFAULT_SUS_MNT_GROUP_ID) {
+		ida_remove(&susfs_mnt_group_ida, id);
+		if (susfs_mnt_group_start > id)
+			susfs_mnt_group_start = id;
+		mnt->mnt_group_id = 0;
+		return;
+	}
+#endif
 	ida_remove(&mnt_group_ida, id);
 	if (mnt_group_start > id)
 		mnt_group_start = id;
@@ -429,19 +513,40 @@ static void drop_mountpoint(struct fs_pin *p)
 #endif
 }
 
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+static struct mount *alloc_vfsmnt(const char *name, bool should_spoof,
+		int custom_mnt_id)
+#else
 static struct mount *alloc_vfsmnt(const char *name)
+#endif
 {
 	struct mount *mnt = kmem_cache_zalloc(mnt_cache, GFP_KERNEL);
 	if (mnt) {
 		int err;
 
+	#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+		if (should_spoof) {
+			if (custom_mnt_id) {
+				mnt->mnt_id = custom_mnt_id;
+				err = 0;
+			} else {
+				err = susfs_mnt_alloc_id(mnt);
+			}
+		} else {
+			err = mnt_alloc_id(mnt);
+		}
+	#else
 		err = mnt_alloc_id(mnt);
+	#endif
 		if (err)
 			goto out_free_cache;
 #ifdef CONFIG_RKP_NS_PROT
 		err = mnt_alloc_vfsmount(mnt);
 		if (err)
 			goto out_free_cache;
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+		SUSFS_MNT_ID_BACKUP(mnt) = 0;
+#endif
 #endif
 		if (name) {
 			mnt->mnt_devname = kstrdup_const(name, GFP_KERNEL);
@@ -1338,7 +1443,11 @@ vfs_kern_mount(struct file_system_type *type, int flags, const char *name, void 
 	if (!type)
 		return ERR_PTR(-ENODEV);
 
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	mnt = alloc_vfsmnt(name, susfs_is_current_ksu_domain(), 0);
+#else
 	mnt = alloc_vfsmnt(name);
+#endif
 	if (!mnt)
 		return ERR_PTR(-ENOMEM);
 #ifdef CONFIG_RKP_NS_PROT
@@ -1380,8 +1489,14 @@ vfs_kern_mount(struct file_system_type *type, int flags, const char *name, void 
 	mnt->mnt.mnt_root = root;
 	mnt->mnt.mnt_sb = root->d_sb;
 	mnt->mnt_mountpoint = mnt->mnt.mnt_root;
-#endif	
+#endif
 	mnt->mnt_parent = mnt;
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	if (susfs_is_current_zygote_domain()) {
+		SUSFS_MNT_ID_BACKUP(mnt) = mnt->mnt_id;
+		mnt->mnt_id = current->susfs_last_fake_mnt_id++;
+	}
+#endif
 	lock_mount_hash();
 	list_add_tail(&mnt->mnt_instance, &root->d_sb->s_mounts);
 	unlock_mount_hash();
@@ -1421,8 +1536,31 @@ static struct mount *clone_mnt(struct mount *old, struct dentry *root,
 #ifdef CONFIG_RKP_NS_PROT
 	int nsflags;
 #endif
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	bool is_current_ksu_domain = susfs_is_current_ksu_domain();
+	bool is_current_zygote_domain = susfs_is_current_zygote_domain();
+#endif
 
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	if (unlikely(is_current_ksu_domain)) {
+		if (!(flag & CL_COPY_MNT_NS))
+			mnt = alloc_vfsmnt(old->mnt_devname, true, 0);
+		else
+			mnt = alloc_vfsmnt(old->mnt_devname, true, old->mnt_id);
+		if (mnt && (flag & CL_COPY_MNT_NS))
+			SUSFS_MNT_ID_BACKUP(mnt) = DEFAULT_SUS_MNT_ID_FOR_KSU_PROC_UNSHARE;
+	} else if (likely(is_current_zygote_domain) &&
+			(old->mnt_id >= DEFAULT_SUS_MNT_ID)) {
+		mnt = alloc_vfsmnt(old->mnt_devname, true, 0);
+	} else if ((flag & CL_COPY_MNT_NS) &&
+			(old->mnt_id >= DEFAULT_SUS_MNT_ID)) {
+		mnt = alloc_vfsmnt(old->mnt_devname, true, 0);
+	} else {
+		mnt = alloc_vfsmnt(old->mnt_devname, false, 0);
+	}
+#else
 	mnt = alloc_vfsmnt(old->mnt_devname);
+#endif
 	if (!mnt)
 		return ERR_PTR(-ENOMEM);
 
@@ -1509,6 +1647,13 @@ static struct mount *clone_mnt(struct mount *old, struct dentry *root,
 	mnt->mnt_mountpoint = mnt->mnt.mnt_root;
 #endif
 	mnt->mnt_parent = mnt;
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	if (likely(is_current_zygote_domain) &&
+			!(flag & CL_ZYGOTE_COPY_MNT_NS)) {
+		SUSFS_MNT_ID_BACKUP(mnt) = mnt->mnt_id;
+		mnt->mnt_id = current->susfs_last_fake_mnt_id++;
+	}
+#endif
 	lock_mount_hash();
 	list_add_tail(&mnt->mnt_instance, &sb->s_mounts);
 	unlock_mount_hash();
@@ -3630,6 +3775,10 @@ struct mnt_namespace *copy_mnt_ns(unsigned long flags, struct mnt_namespace *ns,
 	struct mount *old;
 	struct mount *new;
 	int copy_flags;
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	bool is_zygote_pid = susfs_is_current_zygote_domain();
+	int last_entry_mnt_id = 0;
+#endif
 
 	BUG_ON(!ns);
 
@@ -3649,6 +3798,11 @@ struct mnt_namespace *copy_mnt_ns(unsigned long flags, struct mnt_namespace *ns,
 	copy_flags = CL_COPY_UNBINDABLE | CL_EXPIRE;
 	if (user_ns != ns->user_ns)
 		copy_flags |= CL_SHARED_TO_SLAVE | CL_UNPRIVILEGED;
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	copy_flags |= CL_COPY_MNT_NS;
+	if (is_zygote_pid)
+		copy_flags |= CL_ZYGOTE_COPY_MNT_NS;
+#endif
 #ifdef CONFIG_RKP_NS_PROT
 	new = copy_tree(old, old->mnt->mnt_root, copy_flags);
 #else
@@ -3705,6 +3859,24 @@ struct mnt_namespace *copy_mnt_ns(unsigned long flags, struct mnt_namespace *ns,
 #endif
 			p = next_mnt(p, old);
 	}
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+	if (is_zygote_pid) {
+#ifdef CONFIG_RKP_NS_PROT
+		last_entry_mnt_id = list_first_entry(&new_ns->list,
+				struct mount, mnt_list)->mnt_id;
+#else
+		last_entry_mnt_id = list_first_entry(&new_ns->list,
+				struct mount, mnt_list)->mnt_id;
+#endif
+		list_for_each_entry(q, &new_ns->list, mnt_list) {
+			if (q->mnt_id >= DEFAULT_SUS_MNT_ID)
+				continue;
+			SUSFS_MNT_ID_BACKUP(q) = q->mnt_id;
+			q->mnt_id = last_entry_mnt_id++;
+		}
+	}
+	current->susfs_last_fake_mnt_id = last_entry_mnt_id;
+#endif
 	namespace_unlock();
 
 	if (rootmnt)

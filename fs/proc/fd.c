@@ -17,6 +17,23 @@
 #include "internal.h"
 #include "fd.h"
 
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+#include <linux/susfs_def.h>
+extern bool susfs_is_hide_sus_mnts_for_non_su_procs(void);
+
+static int susfs_proc_mnt_id(struct file *file)
+{
+	struct mount *mnt = real_mount(file->f_path.mnt);
+
+	if (susfs_is_hide_sus_mnts_for_non_su_procs() &&
+			(current->susfs_task_state & TASK_STRUCT_NON_ROOT_USER_APP_PROC)) {
+		while (mnt->mnt_id >= DEFAULT_SUS_MNT_ID && mnt != mnt->mnt_parent)
+			mnt = mnt->mnt_parent;
+	}
+	return mnt->mnt_id;
+}
+#endif
+
 static int seq_show(struct seq_file *m, void *v)
 {
 	struct files_struct *files = NULL;
@@ -55,7 +72,11 @@ static int seq_show(struct seq_file *m, void *v)
 
 	seq_printf(m, "pos:\t%lli\nflags:\t0%o\nmnt_id:\t%i\n",
 		   (long long)file->f_pos, f_flags,
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+		   susfs_proc_mnt_id(file));
+#else
 		   real_mount(file->f_path.mnt)->mnt_id);
+#endif
 
 	show_fd_locks(m, file, files);
 	if (seq_has_overflowed(m))

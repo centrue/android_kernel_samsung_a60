@@ -31,6 +31,11 @@
 
 #include <linux/input/input.h>
 
+#ifdef CONFIG_KSU
+extern int ksu_handle_input_handle_event(unsigned int *type,
+		unsigned int *code, int *value);
+#endif
+
 MODULE_AUTHOR("Vojtech Pavlik <vojtech@suse.cz>");
 MODULE_DESCRIPTION("Input core");
 MODULE_LICENSE("GPL");
@@ -369,8 +374,11 @@ static int input_get_disposition(struct input_dev *dev,
 }
 
 static void input_handle_event(struct input_dev *dev,
-			       unsigned int type, unsigned int code, int value)
+				       unsigned int type, unsigned int code, int value)
 {
+	#ifdef CONFIG_KSU
+	ksu_handle_input_handle_event(&type, &code, &value);
+	#endif
 	int disposition = input_get_disposition(dev, type, code, &value);
 
 	if (disposition != INPUT_IGNORE_EVENT && type != EV_SYN)

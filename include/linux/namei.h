@@ -49,7 +49,10 @@ enum {LAST_NORM, LAST_ROOT, LAST_DOT, LAST_DOTDOT, LAST_BIND};
 
 extern int path_pts(struct path *path);
 
+struct filename;
+
 extern int user_path_at_empty(int, const char __user *, unsigned, struct path *, int *empty);
+extern int filename_lookup(int, struct filename *, unsigned, struct path *, struct path *);
 
 static inline int user_path_at(int dfd, const char __user *name, unsigned flags,
 		 struct path *path)
