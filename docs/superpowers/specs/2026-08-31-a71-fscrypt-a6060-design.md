@@ -80,4 +80,3 @@ A successful build proves only that the selected A71 checkout compiles and
 that the package has the expected static structure. It does not prove that
 the A6060 stock encrypted data policy is fully compatible, because the old
 data was formatted and is no longer available for a direct regression test.
-
