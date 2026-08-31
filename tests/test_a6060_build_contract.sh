@@ -34,6 +34,17 @@ for option in --clean --build --package; do
 		fail "--help must document $option"
 done
 
+grep -q 'CC="\$clang"' "$wrapper" ||
+	fail 'the build must pass the pinned local clang through CC'
+
+clean_status=0
+(
+	cd "$repo_root" || exit 1
+	"$wrapper" --clean --out-dir "$tmp_dir/out" --artifact-dir "$artifact_dir"
+) >/dev/null 2>&1 || clean_status=$?
+(( clean_status == 0 )) ||
+	fail "--clean should exit zero after cleaning selected paths (status $clean_status)"
+
 before=$(repo_files)
 build_status=0
 (

@@ -109,6 +109,8 @@ build_kernel() {
 	local make_env=(
 		ARCH=arm64
 		CROSS_COMPILE="$cross_compile"
+		CC="$clang"
+		CLANG_TRIPLE=aarch64-linux-gnu-
 		DTC_EXT="$script_dir/tools/dtc"
 		CONFIG_BUILD_ARM64_DT_OVERLAY=y
 		KBUILD_BUILD_USER=liaic
@@ -118,8 +120,8 @@ build_kernel() {
 	run_logged "$artifact_dir/config.log" "${make_config[@]}"
 
 	local make_image=(make -C "$script_dir" O="$out_dir" "${make_env[@]}" -j"$jobs" Image.gz)
-	# This 4.14 tree selects GCC through CROSS_COMPILE; the local Android clang
-	# is still checked and recorded so an accidental host compiler is rejected.
+	# Match the known working A6060 build: clang 10.0.5 as CC, with the local
+	# GCC 4.9 toolchain supplying the target binutils and headers.
 	printf 'cross_compile=%s\nclang=%s\njobs=%s\n' "$cross_compile" "$clang" "$jobs" >"$artifact_dir/toolchain.txt"
 	run_logged "$artifact_dir/build.log" "${make_image[@]}"
 
@@ -179,9 +181,15 @@ main() {
 		do_build=1
 		do_package=1
 	fi
-	(( do_clean )) && clean_outputs
-	(( do_build )) && build_kernel
-	(( do_package )) && package_boot
+	if (( do_clean )); then
+		clean_outputs
+	fi
+	if (( do_build )); then
+		build_kernel
+	fi
+	if (( do_package )); then
+		package_boot
+	fi
 }
 
 main "$@"
