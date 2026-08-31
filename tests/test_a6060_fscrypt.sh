@@ -39,6 +39,8 @@ else
 		fail 'fscrypt_supported_v1_policy() must accept FSCRYPT_POLICY_FLAG_IV_INO_LBLK_32'
 	grep -qF 'Unsupported encryption flags' "$tmp_dir/v1-policy.c" ||
 		fail 'fscrypt_supported_v1_policy() must retain the unknown-flag warning'
+	grep -qF 'policy->contents_encryption_mode != FSCRYPT_MODE_PRIVATE' "$tmp_dir/v1-policy.c" ||
+		fail 'v1 IV_INO_LBLK_32 must be restricted to private policies with initialized hashed inodes'
 
 	awk '
 		/^bool fscrypt_policies_equal\(/ { in_function = 1 }
@@ -57,9 +59,11 @@ else
 		fail 'fscrypt_policies_equal() must special-case private policies'
 	grep -qF '~FSCRYPT_POLICY_FLAG_IV_INO_LBLK_32' "$tmp_dir/policies-equal.c" ||
 		fail 'private policy comparison must mask IV_INO_LBLK_32'
+	grep -qF 'policy1->version == FSCRYPT_POLICY_V1' "$tmp_dir/policies-equal.c" ||
+		fail 'private policy comparison must mask IV_INO_LBLK_32 only for v1 policies'
 
 	awk '
-		/^static int fscrypt_update_context\(/ { in_function = 1 }
+		/^static (int|void) fscrypt_update_context\(/ { in_function = 1 }
 		in_function {
 			print
 			opens = gsub(/\{/, "{")
@@ -77,6 +81,9 @@ else
 		fail 'fscrypt_update_context() must identify SDHCI storage'
 	grep -qF 'ctx->v1.flags |= FSCRYPT_POLICY_FLAG_IV_INO_LBLK_32' "$tmp_dir/update-context.c" ||
 		fail 'fscrypt_update_context() must add IV_INO_LBLK_32 for SDHCI'
+	if grep -qF 'return -EINVAL' "$tmp_dir/update-context.c"; then
+		fail 'fscrypt_update_context() must not fail unresolved or non-SDHCI storage'
+	fi
 
 	awk '
 		/^int fscrypt_inherit_context\(/ { in_function = 1 }
@@ -93,8 +100,9 @@ else
 	' "$policy_file" >"$tmp_dir/inherit-context.c"
 	grep -qF 'fscrypt_update_context(&ctx)' "$tmp_dir/inherit-context.c" ||
 		fail 'fscrypt_inherit_context() must update private contexts'
-	grep -qF 'if (res)' "$tmp_dir/inherit-context.c" ||
-		fail 'fscrypt_inherit_context() must propagate context-update failures'
+	if grep -qF 'res = fscrypt_update_context(&ctx)' "$tmp_dir/inherit-context.c"; then
+		fail 'fscrypt_inherit_context() must not fail on unresolved storage'
+	fi
 fi
 
 for hook in \

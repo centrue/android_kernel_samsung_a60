@@ -29,7 +29,8 @@ bool fscrypt_policies_equal(const union fscrypt_policy *policy1,
 	if (policy1->version != policy2->version)
 		return false;
 
-	if (fscrypt_policy_contents_mode(policy1) == FSCRYPT_MODE_PRIVATE)
+	if (policy1->version == FSCRYPT_POLICY_V1 &&
+	    fscrypt_policy_contents_mode(policy1) == FSCRYPT_MODE_PRIVATE)
 		return !memcmp(policy1->v1.master_key_descriptor,
 			       policy2->v1.master_key_descriptor,
 			       FSCRYPT_KEY_DESCRIPTOR_SIZE) &&
@@ -139,6 +140,13 @@ static bool fscrypt_supported_v1_policy(const struct fscrypt_policy_v1 *policy,
 			      FSCRYPT_POLICY_FLAG_IV_INO_LBLK_32)) {
 		fscrypt_warn(inode, "Unsupported encryption flags (0x%02x)",
 			     policy->flags);
+		return false;
+	}
+
+	if ((policy->flags & FSCRYPT_POLICY_FLAG_IV_INO_LBLK_32) &&
+	    policy->contents_encryption_mode != FSCRYPT_MODE_PRIVATE) {
+		fscrypt_warn(inode,
+			     "IV_INO_LBLK_32 is only supported with private mode");
 		return false;
 	}
 
@@ -634,15 +642,12 @@ EXPORT_SYMBOL(fscrypt_has_permitted_context);
 
 #define SDHCI "sdhci"
 
-static int fscrypt_update_context(union fscrypt_context *ctx)
+static void fscrypt_update_context(union fscrypt_context *ctx)
 {
 	char *boot = "ufs";
 
-	if (fscrypt_find_storage_type(&boot))
-		return -EINVAL;
-	if (!strcmp(boot, SDHCI))
+	if (!fscrypt_find_storage_type(&boot) && !strcmp(boot, SDHCI))
 		ctx->v1.flags |= FSCRYPT_POLICY_FLAG_IV_INO_LBLK_32;
-	return 0;
 }
 
 /**
@@ -672,11 +677,8 @@ int fscrypt_inherit_context(struct inode *parent, struct inode *child,
 
 	ctxsize = fscrypt_new_context_from_policy(&ctx, &ci->ci_policy);
 	if (fscrypt_policy_contents_mode(&ci->ci_policy) ==
-	    FSCRYPT_MODE_PRIVATE) {
-		res = fscrypt_update_context(&ctx);
-		if (res)
-			return res;
-	}
+	    FSCRYPT_MODE_PRIVATE)
+		fscrypt_update_context(&ctx);
 
 	BUILD_BUG_ON(sizeof(ctx) != FSCRYPT_SET_CONTEXT_MAX_SIZE);
 
