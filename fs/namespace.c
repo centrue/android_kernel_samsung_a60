@@ -135,12 +135,7 @@ static DEFINE_IDA(susfs_mnt_group_ida);
 static int susfs_mnt_id_start = DEFAULT_SUS_MNT_ID;
 static int susfs_mnt_group_start = DEFAULT_SUS_MNT_GROUP_ID;
 
-#ifdef CONFIG_RKP_NS_PROT
-#define SUSFS_VFSMNT(m) ((m)->mnt)
-#else
-#define SUSFS_VFSMNT(m) (&(m)->mnt)
-#endif
-#define SUSFS_MNT_ID_BACKUP(m) (SUSFS_VFSMNT(m)->susfs_mnt_id_backup)
+#define SUSFS_MNT_ID_BACKUP(m) ((m)->susfs_mnt_id_backup)
 
 static int susfs_mnt_alloc_id(struct mount *mnt)
 {
@@ -544,9 +539,6 @@ static struct mount *alloc_vfsmnt(const char *name)
 		err = mnt_alloc_vfsmount(mnt);
 		if (err)
 			goto out_free_cache;
-#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-		SUSFS_MNT_ID_BACKUP(mnt) = 0;
-#endif
 #endif
 		if (name) {
 			mnt->mnt_devname = kstrdup_const(name, GFP_KERNEL);
