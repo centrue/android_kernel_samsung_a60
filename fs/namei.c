@@ -40,6 +40,11 @@
 #include <linux/init_task.h>
 #include <linux/uaccess.h>
 
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+#include <linux/susfs_def.h>
+extern bool susfs_is_inode_sus_path(struct inode *inode);
+#endif
+
 #ifdef CONFIG_FSCRYPT_SDP
 #include <linux/fscrypto_sdp_name.h>
 #endif
@@ -1661,6 +1666,13 @@ static struct dentry *lookup_dcache(const struct qstr *name,
 			return ERR_PTR(error);
 		}
 	}
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+	if (dentry && dentry->d_inode &&
+		susfs_is_inode_sus_path(dentry->d_inode)) {
+		dput(dentry);
+		return ERR_PTR(-ENOENT);
+	}
+#endif
 	return dentry;
 }
 
@@ -1970,6 +1982,15 @@ static int walk_component(struct nameidata *nd, int flags)
 		inode = d_backing_inode(path.dentry);
 	}
 
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+	if (inode && susfs_is_inode_sus_path(inode)) {
+		if (nd->flags & LOOKUP_RCU)
+			return -ECHILD;
+		dput(path.dentry);
+		return -ENOENT;
+	}
+#endif
+
 	return step_into(nd, &path, flags, inode, seq);
 }
 
@@ -2223,6 +2244,11 @@ static int link_path_walk(const char *name, struct nameidata *nd)
 		u64 hash_len;
 		int type;
 
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+		if (nd->path.dentry->d_inode &&
+			susfs_is_inode_sus_path(nd->path.dentry->d_inode))
+			return -ENOENT;
+#endif
 		err = may_lookup(nd);
 		if (err)
 			return err;

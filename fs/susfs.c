@@ -7,7 +7,9 @@
 #include <linux/namei.h>
 #include <linux/list.h>
 #include <linux/init_task.h>
+#include <linux/mutex.h>
 #include <linux/spinlock.h>
+#include <linux/rcupdate.h>
 #include <linux/stat.h>
 #include <linux/uaccess.h>
 #include <linux/version.h>
@@ -15,6 +17,7 @@
 #include <linux/statfs.h>
 #include <linux/susfs.h>
 #include "mount.h"
+#include "fuse/fuse_i.h"
 
 static spinlock_t susfs_spin_lock;
 
@@ -36,108 +39,139 @@ bool susfs_is_log_enabled __read_mostly = true;
 static void susfs_extra_workfn(struct work_struct *work);
 #endif
 
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+static void susfs_run_sus_path_loop(void);
+#endif
+
 /* sus_path */
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
-static DEFINE_HASHTABLE(SUS_PATH_HLIST, 10);
-static int susfs_update_sus_path_inode(char *target_pathname) {
-	struct path p;
-	struct inode *inode = NULL;
-	const char *dev_type;
+static DEFINE_MUTEX(susfs_mutex_lock_sus_path);
+static LIST_HEAD(LH_SUS_PATH_LOOP);
 
-	if (kern_path(target_pathname, LOOKUP_FOLLOW, &p)) {
-		SUSFS_LOGE("Failed opening file '%s'\n", target_pathname);
-		return 1;
+static int susfs_mark_sus_path_inode(const char *target_pathname)
+{
+	struct path path;
+	struct inode *inode;
+	struct fuse_inode *fi;
+	int err;
+
+	err = kern_path(target_pathname, LOOKUP_FOLLOW, &path);
+	if (err) {
+		SUSFS_LOGE("failed opening path '%s': %d\n", target_pathname, err);
+		return err;
 	}
 
-	// - We don't allow paths of which filesystem type is "tmpfs" or "fuse".
-	//   For tmpfs, because its starting inode->i_ino will begin with 1 again,
-	//   so it will cause wrong comparison in function susfs_sus_ino_for_filldir64()
-	//   For fuse, which is almost storage related, sus_path should not handle any paths of
-	//   which filesystem is "fuse" as well, since app can write to "fuse" and lookup files via
-	//   like binder / system API (you can see the uid is changed to 1000)/
-	// - so sus_path should be applied only on read-only filesystem like "erofs" or "f2fs", but not "tmpfs" or "fuse",
-	//   people may rely on HMA for /data isolation instead.
-	dev_type = p.mnt->mnt_sb->s_type->name;
-	if (!strcmp(dev_type, "tmpfs") ||
-		!strcmp(dev_type, "fuse")) {
-		SUSFS_LOGE("target_pathname: '%s' cannot be added since its filesystem type is '%s'\n",
-						target_pathname, dev_type);
-		path_put(&p);
-		return 1;
+	inode = d_backing_inode(path.dentry);
+	if (!inode || !inode->i_mapping) {
+		err = -ENOENT;
+		goto out;
 	}
 
-	inode = d_inode(p.dentry);
-	if (!inode) {
-		SUSFS_LOGE("inode is NULL\n");
-		path_put(&p);
-		return 1;
-	}
-
-	if (!(inode->i_state & INODE_STATE_SUS_PATH)) {
-		spin_lock(&inode->i_lock);
-		inode->i_state |= INODE_STATE_SUS_PATH;
-		spin_unlock(&inode->i_lock);
-	}
-	path_put(&p);
-	return 0;
-}
-
-int susfs_add_sus_path(struct st_susfs_sus_path* __user user_info) {
-	struct st_susfs_sus_path info;
-	struct st_susfs_sus_path_hlist *new_entry, *tmp_entry;
-	struct hlist_node *tmp_node;
-	int bkt;
-	bool update_hlist = false;
-
-	if (copy_from_user(&info, user_info, sizeof(info))) {
-		SUSFS_LOGE("failed copying from userspace\n");
-		return 1;
-	}
-
-	spin_lock(&susfs_spin_lock);
-	hash_for_each_safe(SUS_PATH_HLIST, bkt, tmp_node, tmp_entry, node) {
-	if (!strcmp(tmp_entry->target_pathname, info.target_pathname)) {
-			hash_del(&tmp_entry->node);
-			kfree(tmp_entry);
-			update_hlist = true;
-			break;
+	if (inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
+		fi = get_fuse_inode(inode);
+		if (!fi || !fi->inode.i_mapping) {
+			err = -ENOENT;
+			goto out;
 		}
+		set_bit(AS_FLAGS_SUS_PATH, &fi->inode.i_state);
 	}
-	spin_unlock(&susfs_spin_lock);
-
-	new_entry = kmalloc(sizeof(struct st_susfs_sus_path_hlist), GFP_KERNEL);
-	if (!new_entry) {
-		SUSFS_LOGE("no enough memory\n");
-		return 1;
-	}
-
-	new_entry->target_ino = info.target_ino;
-	strncpy(new_entry->target_pathname, info.target_pathname, SUSFS_MAX_LEN_PATHNAME-1);
-	if (susfs_update_sus_path_inode(new_entry->target_pathname)) {
-		kfree(new_entry);
-		return 1;
-	}
-	spin_lock(&susfs_spin_lock);
-	hash_add(SUS_PATH_HLIST, &new_entry->node, info.target_ino);
-	if (update_hlist) {
-		SUSFS_LOGI("target_ino: '%lu', target_pathname: '%s' is successfully updated to SUS_PATH_HLIST\n",
-				new_entry->target_ino, new_entry->target_pathname);	
-	} else {
-		SUSFS_LOGI("target_ino: '%lu', target_pathname: '%s' is successfully added to SUS_PATH_HLIST\n",
-				new_entry->target_ino, new_entry->target_pathname);
-	}
-	spin_unlock(&susfs_spin_lock);
-	return 0;
+	set_bit(AS_FLAGS_SUS_PATH, &inode->i_state);
+	SUSFS_LOGI("flagged SUS_PATH '%s' ino=%lu\n", target_pathname,
+			inode->i_ino);
+	err = 0;
+out:
+	path_put(&path);
+	return err;
 }
 
-int susfs_sus_ino_for_filldir64(unsigned long ino) {
-	struct st_susfs_sus_path_hlist *entry;
+void susfs_add_sus_path(void __user **user_info)
+{
+	struct st_susfs_sus_path info = { 0 };
 
-	hash_for_each_possible(SUS_PATH_HLIST, entry, node, ino) {
-		if (entry->target_ino == ino)
-			return 1;
+	if (copy_from_user(&info,
+			(struct st_susfs_sus_path __user *)*user_info, sizeof(info))) {
+		info.err = -EFAULT;
+		goto out;
 	}
-	return 0;
+	info.target_pathname[SUSFS_MAX_LEN_PATHNAME - 1] = '\0';
+	if (!info.target_pathname[0]) {
+		info.err = -EINVAL;
+		goto out;
+	}
+	info.err = susfs_mark_sus_path_inode(info.target_pathname);
+out:
+	if (copy_to_user(&((struct st_susfs_sus_path __user *)*user_info)->err,
+			&info.err, sizeof(info.err)))
+		info.err = -EFAULT;
+	SUSFS_LOGI("CMD_SUSFS_ADD_SUS_PATH -> ret: %d\n", info.err);
+}
+
+void susfs_add_sus_path_loop(void __user **user_info)
+{
+	struct st_susfs_sus_path info = { 0 };
+	struct st_susfs_sus_path_list *entry;
+
+	if (copy_from_user(&info,
+			(struct st_susfs_sus_path __user *)*user_info, sizeof(info))) {
+		info.err = -EFAULT;
+		goto out;
+	}
+	info.target_pathname[SUSFS_MAX_LEN_PATHNAME - 1] = '\0';
+	if (!info.target_pathname[0]) {
+		info.err = -EINVAL;
+		goto out;
+	}
+	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+	if (!entry) {
+		info.err = -ENOMEM;
+		goto out;
+	}
+	strncpy(entry->target_pathname, info.target_pathname,
+			SUSFS_MAX_LEN_PATHNAME - 1);
+	strncpy(entry->info.target_pathname, info.target_pathname,
+			SUSFS_MAX_LEN_PATHNAME - 1);
+	INIT_LIST_HEAD(&entry->list);
+	mutex_lock(&susfs_mutex_lock_sus_path);
+	list_add_tail(&entry->list, &LH_SUS_PATH_LOOP);
+	mutex_unlock(&susfs_mutex_lock_sus_path);
+	info.err = 0;
+out:
+	if (copy_to_user(&((struct st_susfs_sus_path __user *)*user_info)->err,
+			&info.err, sizeof(info.err)))
+		info.err = -EFAULT;
+	SUSFS_LOGI("CMD_SUSFS_ADD_SUS_PATH_LOOP -> ret: %d\n", info.err);
+}
+
+static void susfs_run_sus_path_loop(void)
+{
+	struct st_susfs_sus_path_list *entry;
+
+	mutex_lock(&susfs_mutex_lock_sus_path);
+	list_for_each_entry(entry, &LH_SUS_PATH_LOOP, list)
+		susfs_mark_sus_path_inode(entry->target_pathname);
+	mutex_unlock(&susfs_mutex_lock_sus_path);
+}
+
+bool susfs_is_inode_sus_path(struct inode *inode)
+{
+	struct fuse_inode *fi;
+	struct inode *check_inode = inode;
+
+	if (!susfs_is_current_proc_umounted_app() || !inode || !inode->i_mapping)
+		return false;
+	if (inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
+		fi = get_fuse_inode(inode);
+		if (!fi || !fi->inode.i_mapping)
+			return false;
+		check_inode = &fi->inode;
+	}
+	return test_bit(AS_FLAGS_SUS_PATH, &check_inode->i_state) &&
+		current_uid().val != check_inode->i_uid.val;
+}
+
+int susfs_get_data_path(struct path *path)
+{
+	return kern_path("/data", LOOKUP_FOLLOW, path);
 }
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 
@@ -307,6 +341,7 @@ out_free_pathname:
 
 /* sus_kstat */
 #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+static DEFINE_MUTEX(susfs_mutex_lock_sus_kstat);
 static DEFINE_HASHTABLE(SUS_KSTAT_HLIST, 10);
 
 static int susfs_kstat_reply(void __user *user_info,
@@ -318,9 +353,11 @@ static int susfs_kstat_reply(void __user *user_info,
 	return err;
 }
 
-static int susfs_update_sus_kstat_inode(char *target_pathname) {
+static int susfs_update_sus_kstat_inode(char *target_pathname,
+		struct st_susfs_sus_kstat_hlist *entry) {
 	struct path p;
 	struct inode *inode = NULL;
+	struct fuse_inode *fi = NULL;
 	int err = 0;
 
 	err = kern_path(target_pathname, LOOKUP_FOLLOW, &p);
@@ -344,10 +381,19 @@ static int susfs_update_sus_kstat_inode(char *target_pathname) {
 		return 1;
 	}
 
-	if (!(inode->i_state & INODE_STATE_SUS_KSTAT)) {
-		spin_lock(&inode->i_lock);
-		inode->i_state |= INODE_STATE_SUS_KSTAT;
-		spin_unlock(&inode->i_lock);
+	if (inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
+		fi = get_fuse_inode(inode);
+		if (!fi || !fi->inode.i_mapping) {
+			path_put(&p);
+			return -ENOENT;
+		}
+		set_bit(AS_FLAGS_SUS_KSTAT, &fi->inode.i_state);
+		entry->target_dev = fi->inode.i_sb->s_dev;
+		entry->is_fuse = true;
+	} else {
+		set_bit(AS_FLAGS_SUS_KSTAT, &inode->i_state);
+		entry->target_dev = inode->i_sb->s_dev;
+		entry->is_fuse = false;
 	}
 	path_put(&p);
 	return 0;
@@ -359,30 +405,21 @@ int susfs_add_sus_kstat(void __user **arg) {
 	struct st_susfs_sus_kstat_hlist *new_entry = NULL, *tmp_entry;
 	struct hlist_node *tmp_node;
 	int bkt;
-	bool update_hlist = false;
+	int err;
+	bool replaced = false;
 
 	if (copy_from_user(&info, user_info, sizeof(info))) {
 		SUSFS_LOGE("failed copying from userspace\n");
 		return -EFAULT;
 	}
 
-	if (strlen(info.target_pathname) == 0) {
+	info.target_pathname[SUSFS_MAX_LEN_PATHNAME - 1] = '\0';
+	if (!info.target_pathname[0]) {
 		SUSFS_LOGE("target_pathname is an empty string\n");
 		return susfs_kstat_reply(user_info, &info, -EINVAL);
 	}
 
-	spin_lock(&susfs_spin_lock);
-	hash_for_each_safe(SUS_KSTAT_HLIST, bkt, tmp_node, tmp_entry, node) {
-		if (!strcmp(tmp_entry->info.target_pathname, info.target_pathname)) {
-			hash_del(&tmp_entry->node);
-			kfree(tmp_entry);
-			update_hlist = true;
-			break;
-		}
-	}
-	spin_unlock(&susfs_spin_lock);
-
-	new_entry = kmalloc(sizeof(struct st_susfs_sus_kstat_hlist), GFP_KERNEL);
+	new_entry = kzalloc(sizeof(*new_entry), GFP_KERNEL);
 	if (!new_entry) {
 		SUSFS_LOGE("no enough memory\n");
 		return susfs_kstat_reply(user_info, &info, -ENOMEM);
@@ -401,51 +438,30 @@ int susfs_add_sus_kstat(void __user **arg) {
 	new_entry->target_ino = info.target_ino;
 	memcpy(&new_entry->info, &info, sizeof(info));
 
-	if (susfs_update_sus_kstat_inode(new_entry->info.target_pathname)) {
+	err = susfs_update_sus_kstat_inode(new_entry->info.target_pathname,
+			new_entry);
+	if (err) {
 		kfree(new_entry);
-		return susfs_kstat_reply(user_info, &info, -ENOENT);
+		return susfs_kstat_reply(user_info, &info, err);
 	}
 
-	spin_lock(&susfs_spin_lock);
-	hash_add(SUS_KSTAT_HLIST, &new_entry->node, info.target_ino);
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 1, 0)
-	if (update_hlist) {
-		SUSFS_LOGI("is_statically: '%d', target_ino: '%lu', target_pathname: '%s', spoofed_ino: '%lu', spoofed_dev: '%lu', spoofed_nlink: '%u', spoofed_size: '%llu', spoofed_atime_tv_sec: '%ld', spoofed_mtime_tv_sec: '%ld', spoofed_ctime_tv_sec: '%ld', spoofed_atime_tv_nsec: '%ld', spoofed_mtime_tv_nsec: '%ld', spoofed_ctime_tv_nsec: '%ld', spoofed_blksize: '%lu', spoofed_blocks: '%llu', is successfully added to SUS_KSTAT_HLIST\n",
-				new_entry->info.is_statically, new_entry->info.target_ino, new_entry->info.target_pathname,
-				new_entry->info.spoofed_ino, new_entry->info.spoofed_dev,
-				new_entry->info.spoofed_nlink, new_entry->info.spoofed_size,
-				new_entry->info.spoofed_atime_tv_sec, new_entry->info.spoofed_mtime_tv_sec, new_entry->info.spoofed_ctime_tv_sec,
-				new_entry->info.spoofed_atime_tv_nsec, new_entry->info.spoofed_mtime_tv_nsec, new_entry->info.spoofed_ctime_tv_nsec,
-				new_entry->info.spoofed_blksize, new_entry->info.spoofed_blocks);
-	} else {
-		SUSFS_LOGI("is_statically: '%d', target_ino: '%lu', target_pathname: '%s', spoofed_ino: '%lu', spoofed_dev: '%lu', spoofed_nlink: '%u', spoofed_size: '%llu', spoofed_atime_tv_sec: '%ld', spoofed_mtime_tv_sec: '%ld', spoofed_ctime_tv_sec: '%ld', spoofed_atime_tv_nsec: '%ld', spoofed_mtime_tv_nsec: '%ld', spoofed_ctime_tv_nsec: '%ld', spoofed_blksize: '%lu', spoofed_blocks: '%llu', is successfully updated to SUS_KSTAT_HLIST\n",
-				new_entry->info.is_statically, new_entry->info.target_ino, new_entry->info.target_pathname,
-				new_entry->info.spoofed_ino, new_entry->info.spoofed_dev,
-				new_entry->info.spoofed_nlink, new_entry->info.spoofed_size,
-				new_entry->info.spoofed_atime_tv_sec, new_entry->info.spoofed_mtime_tv_sec, new_entry->info.spoofed_ctime_tv_sec,
-				new_entry->info.spoofed_atime_tv_nsec, new_entry->info.spoofed_mtime_tv_nsec, new_entry->info.spoofed_ctime_tv_nsec,
-				new_entry->info.spoofed_blksize, new_entry->info.spoofed_blocks);
+	/* Replace an existing pathname only after the new entry is valid. */
+	mutex_lock(&susfs_mutex_lock_sus_kstat);
+	hash_for_each_safe(SUS_KSTAT_HLIST, bkt, tmp_node, tmp_entry, node) {
+		if (!strcmp(tmp_entry->info.target_pathname, info.target_pathname)) {
+			hash_del_rcu(&tmp_entry->node);
+			replaced = true;
+			break;
+		}
 	}
-#else
-	if (update_hlist) {
-		SUSFS_LOGI("is_statically: '%d', target_ino: '%lu', target_pathname: '%s', spoofed_ino: '%lu', spoofed_dev: '%lu', spoofed_nlink: '%u', spoofed_size: '%u', spoofed_atime_tv_sec: '%ld', spoofed_mtime_tv_sec: '%ld', spoofed_ctime_tv_sec: '%ld', spoofed_atime_tv_nsec: '%ld', spoofed_mtime_tv_nsec: '%ld', spoofed_ctime_tv_nsec: '%ld', spoofed_blksize: '%lu', spoofed_blocks: '%llu', is successfully added to SUS_KSTAT_HLIST\n",
-				new_entry->info.is_statically, new_entry->info.target_ino, new_entry->info.target_pathname,
-				new_entry->info.spoofed_ino, new_entry->info.spoofed_dev,
-				new_entry->info.spoofed_nlink, new_entry->info.spoofed_size,
-				new_entry->info.spoofed_atime_tv_sec, new_entry->info.spoofed_mtime_tv_sec, new_entry->info.spoofed_ctime_tv_sec,
-				new_entry->info.spoofed_atime_tv_nsec, new_entry->info.spoofed_mtime_tv_nsec, new_entry->info.spoofed_ctime_tv_nsec,
-				new_entry->info.spoofed_blksize, new_entry->info.spoofed_blocks);
-	} else {
-		SUSFS_LOGI("is_statically: '%d', target_ino: '%lu', target_pathname: '%s', spoofed_ino: '%lu', spoofed_dev: '%lu', spoofed_nlink: '%u', spoofed_size: '%u', spoofed_atime_tv_sec: '%ld', spoofed_mtime_tv_sec: '%ld', spoofed_ctime_tv_sec: '%ld', spoofed_atime_tv_nsec: '%ld', spoofed_mtime_tv_nsec: '%ld', spoofed_ctime_tv_nsec: '%ld', spoofed_blksize: '%lu', spoofed_blocks: '%llu', is successfully updated to SUS_KSTAT_HLIST\n",
-				new_entry->info.is_statically, new_entry->info.target_ino, new_entry->info.target_pathname,
-				new_entry->info.spoofed_ino, new_entry->info.spoofed_dev,
-				new_entry->info.spoofed_nlink, new_entry->info.spoofed_size,
-				new_entry->info.spoofed_atime_tv_sec, new_entry->info.spoofed_mtime_tv_sec, new_entry->info.spoofed_ctime_tv_sec,
-				new_entry->info.spoofed_atime_tv_nsec, new_entry->info.spoofed_mtime_tv_nsec, new_entry->info.spoofed_ctime_tv_nsec,
-				new_entry->info.spoofed_blksize, new_entry->info.spoofed_blocks);
+	hash_add_rcu(SUS_KSTAT_HLIST, &new_entry->node, info.target_ino);
+	mutex_unlock(&susfs_mutex_lock_sus_kstat);
+	if (replaced) {
+		synchronize_rcu();
+		kfree(tmp_entry);
 	}
-#endif
-	spin_unlock(&susfs_spin_lock);
+	SUSFS_LOGI("target_pathname: '%s' is successfully added to SUS_KSTAT_HLIST\n",
+			info.target_pathname);
 	return susfs_kstat_reply(user_info, &info, 0);
 }
 
@@ -462,52 +478,55 @@ int susfs_update_sus_kstat(void __user **arg) {
 		return -EFAULT;
 	}
 
-	spin_lock(&susfs_spin_lock);
+	info.target_pathname[SUSFS_MAX_LEN_PATHNAME - 1] = '\0';
+	new_entry = kmalloc(sizeof(struct st_susfs_sus_kstat_hlist), GFP_KERNEL);
+	if (!new_entry)
+		return susfs_kstat_reply(user_info, &info, -ENOMEM);
+
+	mutex_lock(&susfs_mutex_lock_sus_kstat);
 	hash_for_each_safe(SUS_KSTAT_HLIST, bkt, tmp_node, tmp_entry, node) {
 		if (!strcmp(tmp_entry->info.target_pathname, info.target_pathname)) {
-			if (susfs_update_sus_kstat_inode(tmp_entry->info.target_pathname)) {
-					err = -ENOENT;
-				goto out_spin_unlock;
-			}
-			new_entry = kmalloc(sizeof(struct st_susfs_sus_kstat_hlist), GFP_KERNEL);
-			if (!new_entry) {
-				SUSFS_LOGE("no enough memory\n");
-					err = -ENOMEM;
-				goto out_spin_unlock;
-			}
 			memcpy(&new_entry->info, &tmp_entry->info, sizeof(tmp_entry->info));
-			SUSFS_LOGI("updating target_ino from '%lu' to '%lu' for pathname: '%s' in SUS_KSTAT_HLIST\n",
-							new_entry->info.target_ino, info.target_ino, info.target_pathname);
 			new_entry->target_ino = info.target_ino;
+			new_entry->target_dev = tmp_entry->target_dev;
+			new_entry->is_fuse = tmp_entry->is_fuse;
 			new_entry->info.target_ino = info.target_ino;
-				if (info.flags & SUSFS_KSTAT_SIZE) {
-				SUSFS_LOGI("updating spoofed_size from '%lld' to '%lld' for pathname: '%s' in SUS_KSTAT_HLIST\n",
-								new_entry->info.spoofed_size, info.spoofed_size, info.target_pathname);
+			if (info.flags & SUSFS_KSTAT_SIZE)
 				new_entry->info.spoofed_size = info.spoofed_size;
-			}
-				if (info.flags & SUSFS_KSTAT_BLOCKS) {
-				SUSFS_LOGI("updating spoofed_blocks from '%llu' to '%llu' for pathname: '%s' in SUS_KSTAT_HLIST\n",
-								new_entry->info.spoofed_blocks, info.spoofed_blocks, info.target_pathname);
+			if (info.flags & SUSFS_KSTAT_BLOCKS)
 				new_entry->info.spoofed_blocks = info.spoofed_blocks;
+			err = susfs_update_sus_kstat_inode(new_entry->info.target_pathname,
+					new_entry);
+			if (err) {
+				kfree(new_entry);
+				mutex_unlock(&susfs_mutex_lock_sus_kstat);
+				return susfs_kstat_reply(user_info, &info, err);
 			}
-			hash_del(&tmp_entry->node);
+			hash_del_rcu(&tmp_entry->node);
+			hash_add_rcu(SUS_KSTAT_HLIST, &new_entry->node, info.target_ino);
+			mutex_unlock(&susfs_mutex_lock_sus_kstat);
+			synchronize_rcu();
 			kfree(tmp_entry);
-			hash_add(SUS_KSTAT_HLIST, &new_entry->node, info.target_ino);
-			goto out_spin_unlock;
+			return susfs_kstat_reply(user_info, &info, 0);
 		}
 	}
-out_spin_unlock:
-	spin_unlock(&susfs_spin_lock);
-	if (!err && !new_entry)
-		err = -ENOENT;
+	mutex_unlock(&susfs_mutex_lock_sus_kstat);
+	kfree(new_entry);
+	err = -ENOENT;
 	return susfs_kstat_reply(user_info, &info, err);
 }
 
-void susfs_sus_ino_for_generic_fillattr(unsigned long ino, struct kstat *stat) {
+void susfs_sus_kstat_spoof_generic_fillattr(struct inode *inode,
+		struct kstat *stat) {
 	struct st_susfs_sus_kstat_hlist *entry;
+	unsigned long ino = inode->i_ino;
+	dev_t dev = inode->i_sb->s_dev;
+	bool is_fuse = inode->i_sb->s_magic == FUSE_SUPER_MAGIC;
 
-		hash_for_each_possible(SUS_KSTAT_HLIST, entry, node, ino) {
-		if (entry->target_ino == ino) {
+	rcu_read_lock();
+	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, ino) {
+		if (entry->target_ino == ino && entry->target_dev == dev &&
+			entry->is_fuse == is_fuse) {
 			int flags = entry->info.flags;
 
 			if (flags & SUSFS_KSTAT_DEV)
@@ -534,21 +553,31 @@ void susfs_sus_ino_for_generic_fillattr(unsigned long ino, struct kstat *stat) {
 				stat->blocks = entry->info.spoofed_blocks;
 			if (flags & SUSFS_KSTAT_BLKSIZE)
 				stat->blksize = entry->info.spoofed_blksize;
+			rcu_read_unlock();
 			return;
 		}
 	}
+	rcu_read_unlock();
 }
 
-void susfs_sus_ino_for_show_map_vma(unsigned long ino, dev_t *out_dev, unsigned long *out_ino) {
+void susfs_sus_kstat_spoof_show_map_vma(struct inode *inode,
+		dev_t *out_dev, unsigned long *out_ino) {
 	struct st_susfs_sus_kstat_hlist *entry;
+	unsigned long ino = inode->i_ino;
+	dev_t dev = inode->i_sb->s_dev;
+	bool is_fuse = inode->i_sb->s_magic == FUSE_SUPER_MAGIC;
 
-	hash_for_each_possible(SUS_KSTAT_HLIST, entry, node, ino) {
-		if (entry->target_ino == ino) {
+	rcu_read_lock();
+	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, ino) {
+		if (entry->target_ino == ino && entry->target_dev == dev &&
+			entry->is_fuse == is_fuse) {
 			*out_dev = entry->info.spoofed_dev;
 			*out_ino = entry->info.spoofed_ino;
+			rcu_read_unlock();
 			return;
 		}
 	}
+	rcu_read_unlock();
 }
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
 
@@ -981,6 +1010,9 @@ struct susfs_show_features_cmd {
 static void susfs_extra_workfn(struct work_struct *work)
 {
 	atomic_set(&susfs_extra_work_seen, 1);
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+	susfs_run_sus_path_loop();
+#endif
 	SUSFS_LOGI("deferred SUSFS process update observed\n");
 }
 
@@ -1020,6 +1052,13 @@ bool susfs_is_current_proc_umounted(void)
 	return current->susfs_task_state & TASK_STRUCT_UMOUNTED;
 }
 
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+bool susfs_is_current_proc_umounted_app(void)
+{
+	return susfs_is_current_proc_umounted() && current_uid().val >= 10000;
+}
+#endif
+
 void susfs_set_current_proc_umounted(void)
 {
 	current->susfs_task_state |= TASK_STRUCT_UMOUNTED;
@@ -1050,16 +1089,16 @@ static int susfs_copy_bool_result(void __user *user_info, bool enabled, int err)
 	return err;
 }
 
-int susfs_set_hide_sus_mnts_for_non_su_procs(void __user **arg)
+void susfs_set_hide_sus_mnts_for_non_su_procs(void __user **arg)
 {
 	struct susfs_bool_cmd info;
 	void __user *user_info = *arg;
 
 	if (copy_from_user(&info, user_info, sizeof(info)))
-		return -EFAULT;
+		return;
 	susfs_hide_sus_mnts_for_non_su_procs = info.enabled;
 	SUSFS_LOGI("hide suspicious mounts for non-su processes: %d\n", info.enabled);
-	return susfs_copy_bool_result(user_info, info.enabled, 0);
+	susfs_copy_bool_result(user_info, info.enabled, 0);
 }
 
 int susfs_enable_log(void __user **arg)
@@ -1092,10 +1131,18 @@ int susfs_get_enabled_features(void __user **arg)
 	if (!info)
 		return -ENOMEM;
 
+	#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+	len += scnprintf(info->enabled_features + len,
+			 sizeof(info->enabled_features) - len, "SUS_PATH\n");
+	#endif
+	#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
 	len += scnprintf(info->enabled_features + len,
 			 sizeof(info->enabled_features) - len, "SUS_MOUNT\n");
+	#endif
+	#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
 	len += scnprintf(info->enabled_features + len,
 			 sizeof(info->enabled_features) - len, "SUS_KSTAT\n");
+	#endif
 #ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
 	len += scnprintf(info->enabled_features + len,
 			 sizeof(info->enabled_features) - len, "ENABLE_LOG\n");

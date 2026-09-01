@@ -8,6 +8,9 @@
 /********/
 /* shared with userspace ksu_susfs tool */
 #define SUSFS_MAGIC 0xFAFAFAFA
+#ifndef FUSE_SUPER_MAGIC
+#define FUSE_SUPER_MAGIC 0x65735546
+#endif
 #define SUSFS_ERR_CMD_NOT_SUPPORTED 126
 #define CMD_SUSFS_ADD_SUS_PATH 0x55550
 #define CMD_SUSFS_ADD_SUS_PATH_LOOP 0x55553
@@ -29,6 +32,7 @@
 #define CMD_SUSFS_IS_SUS_SU_READY 0x555f0
 #define CMD_SUSFS_SUS_SU 0x60000
 #define CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING 0x60010
+#define CMD_SUSFS_ADD_SUS_MAP 0x60020
 
 #define SUSFS_MAX_LEN_PATHNAME 256 // 256 should address many paths already unless you are doing some strange experimental stuff, then set your own desired length
 #define SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE 8192
@@ -48,16 +52,20 @@
 #define DEFAULT_SUS_MNT_GROUP_ID 1000 /* used by mount->mnt_group_id */
 
 /*
- * inode->i_state => storing flag 'INODE_STATE_'
- * mount->susfs_mnt_id_backup => storing original mnt_id of normal mounts or custom sus mnt_id of sus mounts
- * task_struct->susfs_last_fake_mnt_id => storing last valid fake mnt_id
- * task_struct->susfs_task_state => storing flag 'TASK_STRUCT_'
+ * inode->i_state => storing SUSFS inode flags.  A60 is a 4.14 arm64
+ * kernel, so bits 24..27 remain available; keep these values stable for
+ * the already shipped SUS_MOUNT/SUS_KSTAT implementation.
  */
+#define AS_FLAGS_SUS_PATH 24
+#define AS_FLAGS_SUS_MOUNT 25
+#define AS_FLAGS_SUS_KSTAT 26
+#define AS_FLAGS_OPEN_REDIRECT 27
+#define AS_FLAGS_SUS_MAP 28
 
-#define INODE_STATE_SUS_PATH BIT(24)
-#define INODE_STATE_SUS_MOUNT BIT(25)
-#define INODE_STATE_SUS_KSTAT BIT(26)
-#define INODE_STATE_OPEN_REDIRECT BIT(27)
+#define INODE_STATE_SUS_PATH BIT(AS_FLAGS_SUS_PATH)
+#define INODE_STATE_SUS_MOUNT BIT(AS_FLAGS_SUS_MOUNT)
+#define INODE_STATE_SUS_KSTAT BIT(AS_FLAGS_SUS_KSTAT)
+#define INODE_STATE_OPEN_REDIRECT BIT(AS_FLAGS_OPEN_REDIRECT)
 
 #define TASK_STRUCT_NON_ROOT_USER_APP_PROC BIT(24)
 #define TASK_STRUCT_UMOUNTED BIT(25)

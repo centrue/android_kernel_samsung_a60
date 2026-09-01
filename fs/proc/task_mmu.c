@@ -23,7 +23,7 @@
 #include <linux/io_record.h>
 #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
 #include <linux/susfs_def.h>
-extern void susfs_sus_ino_for_show_map_vma(unsigned long ino,
+extern void susfs_sus_kstat_spoof_show_map_vma(struct inode *inode,
 		dev_t *out_dev, unsigned long *out_ino);
 #endif
 
@@ -396,7 +396,7 @@ show_map_vma(struct seq_file *m, struct vm_area_struct *vma, int is_pid)
 #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
 		if ((current->susfs_task_state & TASK_STRUCT_NON_ROOT_USER_APP_PROC) &&
 				(inode->i_state & INODE_STATE_SUS_KSTAT))
-			susfs_sus_ino_for_show_map_vma(inode->i_ino, &dev, &ino);
+			susfs_sus_kstat_spoof_show_map_vma(inode, &dev, &ino);
 #endif
 		pgoff = ((loff_t)vma->vm_pgoff) << PAGE_SHIFT;
 	}

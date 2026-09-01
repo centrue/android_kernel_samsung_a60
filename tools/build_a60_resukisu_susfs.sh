@@ -8,8 +8,8 @@ common_git_dir=$(git -C "$repo_root" rev-parse --path-format=absolute --git-comm
 kernel_root=$(cd "$(dirname "$common_git_dir")" && pwd)
 project_root=$(cd "$kernel_root/.." && pwd)
 
-out_dir=${A60_SUSFS_OUT_DIR:-$repo_root/out}
-artifact_dir=${A60_SUSFS_ARTIFACT_DIR:-$kernel_root/artifacts/a60-resukisu-susfs}
+out_dir=${A60_SUSFS_OUT_DIR:-$repo_root/out-a60-resukisu-suspath-v2.1.0}
+artifact_dir=${A60_SUSFS_ARTIFACT_DIR:-$kernel_root/artifacts/a60-resukisu-suspath-v2.1.0}
 stock_boot=${A60_STOCK_BOOT:-$project_root/a6060_work/boot.img}
 config_file=${A60_CONFIG:-$project_root/a6060_work/config_extracted}
 stock_dtb=${A60_DTB:-$project_root/artifacts/a6060-oldkernel-first/stock-sm6150.dtb}
@@ -24,14 +24,14 @@ ksu_commit=0b5efe9e0102c43ca5c41174d500f5a7080cd0c7
 
 usage() {
 	cat <<'EOF'
-Usage: ./tools/build_a60_resukisu_susfs.sh [--profile susfs] [options]
+Usage: ./tools/build_a60_resukisu_susfs.sh [--profile suspath-v2.1.0] [options]
 
-Build the A6060 SUSFS profile with the fixed local Android toolchain and make
-a plain Odin tar containing only boot.img. No signing or verification footer
-is added by this script.
+Build the A6060 SUS_PATH/SUS_MOUNT/SUS_KSTAT v2.1.0 profile with the fixed
+local Android toolchain and make a plain Odin tar containing only boot.img.
+No signing or verification footer is added by this script.
 
 Options:
-  --profile susfs          select the minimal SUSFS profile
+  --profile suspath-v2.1.0 select the full core SUSFS profile
   --clean                  remove this build's selected out/artifact paths
   --build                  configure and build Image.gz-dtb
   --package                make the plain boot tar
@@ -113,7 +113,7 @@ build_kernel() {
 		-d KSU_TRACEPOINT_HOOK \
 		-d KSU_MANUAL_HOOK \
 		-e KSU_SUSFS \
-		-d KSU_SUSFS_SUS_PATH \
+		-e KSU_SUSFS_SUS_PATH \
 		-e KSU_SUSFS_SUS_MOUNT \
 		-e KSU_SUSFS_SUS_KSTAT \
 		-d KSU_SUSFS_SPOOF_UNAME \
@@ -137,7 +137,7 @@ build_kernel() {
 		CONFIG_KSU_SUSFS_ENABLE_LOG=y \
 		'# CONFIG_KSU_MANUAL_HOOK is not set' \
 		'# CONFIG_KSU_TRACEPOINT_HOOK is not set' \
-		'# CONFIG_KSU_SUSFS_SUS_PATH is not set' \
+		CONFIG_KSU_SUSFS_SUS_PATH=y \
 		'# CONFIG_KSU_SUSFS_SPOOF_UNAME is not set' \
 		'# CONFIG_KSU_SUSFS_OPEN_REDIRECT is not set' \
 		'# CONFIG_KSU_SUSFS_SUS_MAP is not set' \
@@ -150,7 +150,7 @@ build_kernel() {
 		printf 'kprobes=disabled-in-stock-config\n' >"$artifact_dir/config-contract.txt"
 	fi
 
-	printf 'profile=susfs\nSUSFS_VERSION=v1.5.5\nreSukiSU_commit=%s\ncross_compile=%s\nclang=%s\njobs=%s\n' \
+	printf 'profile=suspath-v2.1.0\nSUSFS_VERSION=v2.1.0\nreSukiSU_commit=%s\ncross_compile=%s\nclang=%s\njobs=%s\n' \
 		"$ksu_commit" "$cross_compile" "$clang" "$jobs" >"$artifact_dir/toolchain.txt"
 	local make_image=(make -C "$repo_root" O="$out_dir" "${make_env[@]}" -j"$jobs" Image.gz)
 	run_logged "$artifact_dir/build.log" "${make_image[@]}"
@@ -171,15 +171,17 @@ package_boot() {
 	command -v python3 >/dev/null 2>&1 || die 'python3 is required'
 	mkdir -p "$artifact_dir"
 	local boot_image="$artifact_dir/boot.img"
-	local tarball="$artifact_dir/boot_A6060ZCS3CWE1_resukisu_susfs.tar"
+	local tarball="$artifact_dir/boot_A6060ZCS3CWE1_resukisu_susfs_path.tar"
 	run_logged "$artifact_dir/package.log" python3 "$repo_root/tools/a6060_bootimg.py" \
 		--input "$stock_boot" --kernel "$kernel_image" --output "$boot_image"
 	python3 "$repo_root/tools/a6060_bootimg.py" --inspect "$boot_image" >"$artifact_dir/boot-info.txt"
 	tar -C "$artifact_dir" -cf "$tarball" boot.img
 	tar -C "$artifact_dir" -tf "$tarball" >"$artifact_dir/tar-list.txt"
 	sha256sum "$kernel_image" "$boot_image" "$tarball" >"$artifact_dir/sha256sums.txt"
+	sed '/^boot_size=/d; /^tar_size=/d' "$artifact_dir/metadata.txt" >"$artifact_dir/.metadata.txt"
 	printf 'boot_size=%s\ntar_size=%s\n' "$(stat -c '%s' "$boot_image")" \
-		"$(stat -c '%s' "$tarball")" >>"$artifact_dir/metadata.txt"
+		"$(stat -c '%s' "$tarball")" >>"$artifact_dir/.metadata.txt"
+	mv -- "$artifact_dir/.metadata.txt" "$artifact_dir/metadata.txt"
 }
 
 main() {
@@ -202,7 +204,7 @@ main() {
 			*) die "unknown option: $1" ;;
 		esac
 	done
-	[[ -z "$profile" || "$profile" == susfs ]] || die "unsupported profile: $profile"
+	[[ -z "$profile" || "$profile" == suspath-v2.1.0 ]] || die "unsupported profile: $profile"
 	if (( !kernel_image_override )); then kernel_image="$artifact_dir/Image.gz-dtb"; fi
 	if (( !do_clean && !do_build && !do_package )); then do_clean=1; do_build=1; do_package=1; fi
 	if (( do_clean )); then clean_outputs; fi

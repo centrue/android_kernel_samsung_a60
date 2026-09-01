@@ -7,9 +7,10 @@
 #include <linux/hashtable.h>
 #include <linux/path.h>
 #include <linux/workqueue.h>
+#include <linux/statfs.h>
 #include <linux/susfs_def.h>
 
-#define SUSFS_VERSION "v1.5.5"
+#define SUSFS_VERSION "v2.1.0"
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5,0,0)
 #define SUSFS_VARIANT "NON-GKI"
 #else
@@ -28,22 +29,29 @@
 /* sus_path */
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
 struct st_susfs_sus_path {
-	unsigned long                    target_ino;
 	char                             target_pathname[SUSFS_MAX_LEN_PATHNAME];
+	int                              err;
 };
 
-struct st_susfs_sus_path_hlist {
-	unsigned long                    target_ino;
+struct st_susfs_sus_path_list {
+	struct list_head                 list;
+	struct st_susfs_sus_path        info;
 	char                             target_pathname[SUSFS_MAX_LEN_PATHNAME];
-	struct hlist_node                node;
 };
 #endif
 
 /* sus_mount */
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+struct st_susfs_hide_sus_mnts_for_non_su_procs {
+	bool                                    enabled;
+	int                                     err;
+};
+
+/* Kept private to the existing A60 mount bookkeeping while the v2.1
+ * hide-mount command uses the structure above. */
 struct st_susfs_sus_mount {
-	char                    target_pathname[SUSFS_MAX_LEN_PATHNAME];
-	unsigned long           target_dev;
+	char                                    target_pathname[SUSFS_MAX_LEN_PATHNAME];
+	unsigned long                           target_dev;
 };
 
 struct st_susfs_sus_mount_list {
@@ -55,27 +63,29 @@ struct st_susfs_sus_mount_list {
 /* sus_kstat */
 #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
 struct st_susfs_sus_kstat {
-	bool                    is_statically;
-	unsigned long           target_ino; // the ino after bind mounted or overlayed
-	char                    target_pathname[SUSFS_MAX_LEN_PATHNAME];
-	unsigned long           spoofed_ino;
-	unsigned long           spoofed_dev;
-	unsigned int            spoofed_nlink;
-	long long               spoofed_size;
-	long                    spoofed_atime_tv_sec;
-	unsigned long           spoofed_atime_tv_nsec;
-	long                    spoofed_mtime_tv_sec;
-	unsigned long           spoofed_mtime_tv_nsec;
-	long                    spoofed_ctime_tv_sec;
-	unsigned long           spoofed_ctime_tv_nsec;
-	long long               spoofed_blocks;
-	long                    spoofed_blksize;
-	int                     flags;
-	int                     err;
+	int                                     is_statically;
+	unsigned long                           target_ino;
+	char                                    target_pathname[SUSFS_MAX_LEN_PATHNAME];
+	unsigned long                           spoofed_ino;
+	unsigned long                           spoofed_dev;
+	unsigned int                            spoofed_nlink;
+	long long                               spoofed_size;
+	long                                    spoofed_atime_tv_sec;
+	unsigned long                           spoofed_atime_tv_nsec;
+	long                                    spoofed_mtime_tv_sec;
+	unsigned long                           spoofed_mtime_tv_nsec;
+	long                                    spoofed_ctime_tv_sec;
+	unsigned long                           spoofed_ctime_tv_nsec;
+	long long                               spoofed_blocks;
+	long                                    spoofed_blksize;
+	int                                     flags;
+	int                                     err;
 };
 
 struct st_susfs_sus_kstat_hlist {
 	unsigned long                           target_ino;
+	unsigned long                           target_dev;
+	bool                                    is_fuse;
 	struct st_susfs_sus_kstat               info;
 	struct hlist_node                       node;
 };
@@ -130,26 +140,23 @@ struct st_sus_su {
 /***********************/
 /* sus_path */
 #ifdef CONFIG_KSU_SUSFS_SUS_PATH
-int susfs_add_sus_path(struct st_susfs_sus_path* __user user_info);
-int susfs_sus_ino_for_filldir64(unsigned long ino);
+void susfs_add_sus_path(void __user **user_info);
+void susfs_add_sus_path_loop(void __user **user_info);
+bool susfs_is_inode_sus_path(struct inode *inode);
+int susfs_get_data_path(struct path *path);
 #endif
 /* sus_mount */
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-int susfs_add_sus_mount(struct st_susfs_sus_mount* __user user_info);
-#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT
-int susfs_auto_add_sus_bind_mount(const char *pathname, struct path *path_target);
-#endif // #ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT
-#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT
-void susfs_auto_add_sus_ksu_default_mount(const char __user *to_pathname);
-#endif // #ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT
+void susfs_set_hide_sus_mnts_for_non_su_procs(void __user **user_info);
 #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
 
 /* sus_kstat */
 #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
-int susfs_add_sus_kstat(void __user **arg);
-int susfs_update_sus_kstat(void __user **arg);
-void susfs_sus_ino_for_generic_fillattr(unsigned long ino, struct kstat *stat);
-void susfs_sus_ino_for_show_map_vma(unsigned long ino, dev_t *out_dev, unsigned long *out_ino);
+int susfs_add_sus_kstat(void __user **user_info);
+int susfs_update_sus_kstat(void __user **user_info);
+void susfs_sus_kstat_spoof_generic_fillattr(struct inode *inode, struct kstat *stat);
+void susfs_sus_kstat_spoof_show_map_vma(struct inode *inode,
+		dev_t *out_dev, unsigned long *out_ino);
 #endif
 /* try_umount */
 #ifdef CONFIG_KSU_SUSFS_TRY_UMOUNT
@@ -196,12 +203,14 @@ bool susfs_is_current_proc_umounted(void);
 void susfs_set_current_proc_umounted(void);
 void susfs_set_current_proc_umounted_for_zygote_next(void);
 void susfs_start_sdcard_monitor_fn(void);
-int susfs_set_hide_sus_mnts_for_non_su_procs(void __user **arg);
 int susfs_enable_log(void __user **arg);
 int susfs_set_avc_log_spoofing(void __user **arg);
 int susfs_get_enabled_features(void __user **arg);
 int susfs_show_version(void __user **arg);
 int susfs_show_variant(void __user **arg);
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+bool susfs_is_current_proc_umounted_app(void);
+#endif
 #endif
 
 #endif

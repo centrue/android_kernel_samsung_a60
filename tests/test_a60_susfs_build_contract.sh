@@ -21,7 +21,7 @@ for line in \
 	'CONFIG_KSU_SUSFS_ENABLE_LOG=y' \
 	'# CONFIG_KSU_MANUAL_HOOK is not set' \
 	'# CONFIG_KSU_TRACEPOINT_HOOK is not set' \
-	'# CONFIG_KSU_SUSFS_SUS_PATH is not set' \
+	'CONFIG_KSU_SUSFS_SUS_PATH=y' \
 	'# CONFIG_KSU_SUSFS_SPOOF_UNAME is not set' \
 	'# CONFIG_KSU_SUSFS_OPEN_REDIRECT is not set' \
 	'# CONFIG_KSU_SUSFS_SUS_MAP is not set'; do
@@ -29,8 +29,8 @@ for line in \
 done
 
 for line in \
-	'--profile susfs' \
-	'a60-resukisu-susfs' \
+	'--profile suspath-v2.1.0' \
+	'a60-resukisu-suspath-v2.1.0' \
 	'a6060_bootimg.py' \
 	'CONFIG_KSU_SUSFS=y' \
 	'CONFIG_KSU_MANUAL_HOOK is not set'; do
