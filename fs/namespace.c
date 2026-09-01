@@ -31,6 +31,9 @@
 #ifdef CONFIG_RKP_NS_PROT
 #include <linux/slub_def.h>
 #endif
+#ifdef CONFIG_KSU_SUSFS
+#include <linux/susfs.h>
+#endif
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
 #include <linux/susfs_def.h>
 #endif
@@ -2978,8 +2981,22 @@ static int do_loopback(struct path *path, const char *old_name,
 		umount_tree(mnt, UMOUNT_SYNC);
 		unlock_mount_hash();
 	}
-out2:
+	out2:
 	unlock_mount(mp);
+	/* These helpers may sleep; run them only after the mount lock is gone. */
+#if defined(CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT) || \
+	defined(CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT)
+	if (!err) {
+		if (susfs_is_current_ksu_domain()) {
+#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT
+			susfs_auto_add_sus_bind_mount(old_name, &old_path);
+#endif
+#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT
+			susfs_auto_add_try_umount_for_bind_mount(path);
+#endif
+		}
+	}
+#endif
 out:
 	path_put(&old_path);
 	return err;
@@ -3690,6 +3707,14 @@ long do_mount(const char *dev_name, const char __user *dir_name,
 	else
 		retval = do_new_mount(&path, type_page, sb_flags, mnt_flags,
 				      dev_name, data_page);
+
+#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT
+	/* Automatic SUSFS bookkeeping is best-effort and never changes mount(). */
+	if (!retval && susfs_is_current_ksu_domain() &&
+		!(flags & (MS_REMOUNT | MS_BIND | MS_SHARED | MS_PRIVATE |
+			   MS_SLAVE | MS_UNBINDABLE)))
+		susfs_auto_add_sus_ksu_default_mount(dir_name);
+#endif
 dput_out:
 	path_put(&path);
 	return retval;

@@ -107,10 +107,10 @@ OverlayFS 关闭，避免把尚未完成 A60 适配的功能混入已验证镜�
 
 ```bash
 python3 tools/a6060_bootimg.py --inspect \
-  artifacts/a60-resukisu-susfs-extended/boot.img
+  out/a60-resukisu-susfs-extended/boot.img
 
 tar -tf \
-  artifacts/a60-resukisu-susfs-extended/boot_A6060ZCS3CWE1_resukisu_susfs_extended.tar
+  out/a60-resukisu-susfs-extended/boot_A6060ZCS3CWE1_resukisu_susfs_extended.tar
 ```
 
 预期 tar 输出只有：
@@ -138,7 +138,7 @@ load address:  0x8000
 ## 产物目录
 
 ```text
-artifacts/a60-resukisu-susfs-extended/
+out/a60-resukisu-susfs-extended/
 ├── Image.gz-dtb
 ├── boot.img
 ├── boot_A6060ZCS3CWE1_resukisu_susfs_extended.tar

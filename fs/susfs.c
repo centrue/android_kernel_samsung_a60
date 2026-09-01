@@ -23,7 +23,7 @@ static spinlock_t susfs_spin_lock;
 
 extern bool susfs_is_current_ksu_domain(void);
 #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
-extern void ksu_try_umount(const char *mnt, bool check_mnt, int flags);
+extern int ksu_try_umount(const char *mnt, bool check_mnt, int flags);
 #endif
 
 #ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
@@ -33,6 +33,35 @@ bool susfs_is_log_enabled __read_mostly = true;
 #else
 #define SUSFS_LOGI(fmt, ...) 
 #define SUSFS_LOGE(fmt, ...) 
+#endif
+
+#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+static atomic_t susfs_auto_bind_marker_logged = ATOMIC_INIT(0);
+static atomic_t susfs_auto_default_marker_logged = ATOMIC_INIT(0);
+static atomic_t susfs_auto_try_marker_logged = ATOMIC_INIT(0);
+
+/* A missing marker enables the feature.  Failed lookups are intentionally
+ * treated as missing so a not-yet-mounted /data cannot stop boot. */
+static bool susfs_auto_marker_present(const char *marker, atomic_t *logged,
+		const char *feature)
+{
+	struct path marker_path;
+	int err;
+
+	err = kern_path(marker, LOOKUP_FOLLOW, &marker_path);
+	if (!err) {
+		path_put(&marker_path);
+		if (atomic_cmpxchg(logged, 0, 1) == 0)
+			SUSFS_LOGI("SUSFS[%s] marker present; automatic handling disabled\n",
+				feature);
+		return true;
+	}
+
+	if (atomic_cmpxchg(logged, 0, 1) == 0)
+		SUSFS_LOGI("SUSFS[%s] marker lookup failed (%d); automatic handling enabled\n",
+			feature, err);
+	return false;
+}
 #endif
 
 #ifdef CONFIG_KSU_SUSFS
@@ -272,6 +301,10 @@ int susfs_auto_add_sus_bind_mount(const char *pathname, struct path *path_target
 	struct mount *mnt;
 	struct inode *inode;
 
+	if (susfs_auto_marker_present(DATA_ADB_NO_AUTO_ADD_SUS_BIND_MOUNT,
+			&susfs_auto_bind_marker_logged, "auto_bind"))
+		return 0;
+
 	mnt = real_mount(path_target->mnt);
 	if (mnt->mnt_group_id > 0 && // 0 means no peer group
 		mnt->mnt_group_id < DEFAULT_SUS_MNT_GROUP_ID) {
@@ -285,7 +318,8 @@ int susfs_auto_add_sus_bind_mount(const char *pathname, struct path *path_target
 		spin_lock(&inode->i_lock);
 		inode->i_state |= INODE_STATE_SUS_MOUNT;
 		spin_unlock(&inode->i_lock);
-		SUSFS_LOGI("set SUS_MOUNT inode state for source bind mount path '%s'\n", pathname);
+		SUSFS_LOGI("SUSFS[mount] SUSFS[auto_bind] set inode state for source bind mount path '%s'\n",
+			pathname);
 	}
 	return 0;
 }
@@ -296,6 +330,10 @@ void susfs_auto_add_sus_ksu_default_mount(const char __user *to_pathname) {
 	char *pathname = NULL;
 	struct path path;
 	struct inode *inode;
+
+	if (susfs_auto_marker_present(DATA_ADB_NO_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT,
+			&susfs_auto_default_marker_logged, "auto_default_mount"))
+		return;
 
 	pathname = kmalloc(SUSFS_MAX_LEN_PATHNAME, GFP_KERNEL);
 	if (!pathname) {
@@ -329,7 +367,8 @@ set_inode_sus_mount:
 		spin_lock(&inode->i_lock);
 		inode->i_state |= INODE_STATE_SUS_MOUNT;
 		spin_unlock(&inode->i_lock);
-		SUSFS_LOGI("set SUS_MOUNT inode state for default KSU mount path '%s'\n", pathname);
+		SUSFS_LOGI("SUSFS[mount] SUSFS[auto_default_mount] set inode state for default KSU mount path '%s'\n",
+			pathname);
 	}
 out_path_put:
 	path_put(&path);
@@ -584,67 +623,114 @@ void susfs_sus_kstat_spoof_show_map_vma(struct inode *inode,
 /* try_umount */
 #ifdef CONFIG_KSU_SUSFS_TRY_UMOUNT
 static LIST_HEAD(LH_TRY_UMOUNT_PATH);
-int susfs_add_try_umount(struct st_susfs_try_umount* __user user_info) {
-	struct st_susfs_try_umount_list *cursor = NULL, *temp = NULL;
+static DEFINE_MUTEX(susfs_try_umount_lock);
+
+struct susfs_try_umount_pending {
+	struct list_head list;
+	char target_pathname[SUSFS_MAX_LEN_PATHNAME];
+	int mnt_mode;
+};
+
+int susfs_add_try_umount(void __user **arg) {
+	struct st_susfs_try_umount_list *cursor = NULL;
 	struct st_susfs_try_umount_list *new_list = NULL;
 	struct st_susfs_try_umount info;
+	void __user *user_info = *arg;
 
 	if (copy_from_user(&info, user_info, sizeof(info))) {
 		SUSFS_LOGE("failed copying from userspace\n");
 		return 1;
 	}
 
-	list_for_each_entry_safe(cursor, temp, &LH_TRY_UMOUNT_PATH, list) {
-		if (unlikely(!strcmp(info.target_pathname, cursor->info.target_pathname))) {
-			SUSFS_LOGE("target_pathname: '%s' is already created in LH_TRY_UMOUNT_PATH\n", info.target_pathname);
-			return 1;
-		}
-	}
-
 	new_list = kmalloc(sizeof(struct st_susfs_try_umount_list), GFP_KERNEL);
 	if (!new_list) {
-		SUSFS_LOGE("no enough memory\n");
-		return 1;
+		SUSFS_LOGE("SUSFS[try_umount] no enough memory\n");
+		return -ENOMEM;
 	}
 
 	memcpy(&new_list->info, &info, sizeof(info));
-
 	INIT_LIST_HEAD(&new_list->list);
-	spin_lock(&susfs_spin_lock);
+
+	mutex_lock(&susfs_try_umount_lock);
+	list_for_each_entry(cursor, &LH_TRY_UMOUNT_PATH, list) {
+		if (unlikely(!strcmp(info.target_pathname, cursor->info.target_pathname))) {
+			mutex_unlock(&susfs_try_umount_lock);
+			kfree(new_list);
+			SUSFS_LOGE("SUSFS[try_umount] target_pathname: '%s' already exists\n",
+				info.target_pathname);
+			return -EEXIST;
+		}
+	}
 	list_add_tail(&new_list->list, &LH_TRY_UMOUNT_PATH);
-	spin_unlock(&susfs_spin_lock);
-	SUSFS_LOGI("target_pathname: '%s', mnt_mode: %d, is successfully added to LH_TRY_UMOUNT_PATH\n", new_list->info.target_pathname, new_list->info.mnt_mode);
+	mutex_unlock(&susfs_try_umount_lock);
+	SUSFS_LOGI("SUSFS[try_umount] target_pathname: '%s', mnt_mode: %d, added\n",
+		new_list->info.target_pathname, new_list->info.mnt_mode);
 	return 0;
 }
 
 void susfs_try_umount(uid_t target_uid) {
-	struct st_susfs_try_umount_list *cursor = NULL;
+	struct st_susfs_try_umount_list *cursor;
+	struct susfs_try_umount_pending *pending;
+	struct susfs_try_umount_pending *pending_cursor, *pending_tmp;
+	LIST_HEAD(pending_list);
 
-	// We should umount in reversed order
+	/* Snapshot under the list lock, then perform path lookup and unmounting
+	 * without holding it.  The reverse insertion order is preserved. */
+	mutex_lock(&susfs_try_umount_lock);
 	list_for_each_entry_reverse(cursor, &LH_TRY_UMOUNT_PATH, list) {
-		SUSFS_LOGI("umounting '%s' for uid: %d\n", cursor->info.target_pathname, target_uid);
-		if (cursor->info.mnt_mode == TRY_UMOUNT_DEFAULT) {
-			ksu_try_umount(cursor->info.target_pathname, false, 0);
-		} else if (cursor->info.mnt_mode == TRY_UMOUNT_DETACH) {
-			ksu_try_umount(cursor->info.target_pathname, false, MNT_DETACH);
-		} else {
-			SUSFS_LOGE("failed umounting '%s' for uid: %d, mnt_mode '%d' not supported\n",
-							cursor->info.target_pathname, target_uid, cursor->info.mnt_mode);
+		pending = kmalloc(sizeof(*pending), GFP_KERNEL);
+		if (!pending) {
+			SUSFS_LOGE("SUSFS[try_umount] snapshot allocation failed\n");
+			break;
 		}
+		strlcpy(pending->target_pathname, cursor->info.target_pathname,
+				sizeof(pending->target_pathname));
+		pending->mnt_mode = cursor->info.mnt_mode;
+		INIT_LIST_HEAD(&pending->list);
+		list_add_tail(&pending->list, &pending_list);
+	}
+	mutex_unlock(&susfs_try_umount_lock);
+
+	list_for_each_entry_safe(pending_cursor, pending_tmp, &pending_list, list) {
+		int ret;
+
+		if (pending_cursor->mnt_mode == TRY_UMOUNT_DEFAULT)
+			ret = ksu_try_umount(pending_cursor->target_pathname, false, 0);
+		else if (pending_cursor->mnt_mode == TRY_UMOUNT_DETACH)
+			ret = ksu_try_umount(pending_cursor->target_pathname, false,
+					MNT_DETACH);
+		else {
+			SUSFS_LOGE("SUSFS[try_umount] path '%s' uid=%u unsupported mode=%d\n",
+				pending_cursor->target_pathname, target_uid,
+				pending_cursor->mnt_mode);
+			list_del(&pending_cursor->list);
+			kfree(pending_cursor);
+			continue;
+		}
+		SUSFS_LOGI("SUSFS[try_umount] path '%s' uid=%u mode=%d ret=%d\n",
+			pending_cursor->target_pathname, target_uid,
+			pending_cursor->mnt_mode, ret);
+		list_del(&pending_cursor->list);
+		kfree(pending_cursor);
 	}
 }
 
 #ifdef CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT
 void susfs_auto_add_try_umount_for_bind_mount(struct path *path) {
-	struct st_susfs_try_umount_list *cursor = NULL, *temp = NULL;
+	struct st_susfs_try_umount_list *cursor = NULL;
 	struct st_susfs_try_umount_list *new_list = NULL;
 	char *pathname = NULL, *dpath = NULL;
 #ifdef CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT
 	bool is_magic_mount_path = false;
 #endif
 
+	if (susfs_auto_marker_present(DATA_ADB_NO_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT,
+			&susfs_auto_try_marker_logged, "try_umount"))
+		return;
+
 #ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
-	if (path->dentry->d_inode->i_state & INODE_STATE_SUS_KSTAT) {
+	if (path->dentry->d_inode &&
+		path->dentry->d_inode->i_state & INODE_STATE_SUS_KSTAT) {
 		SUSFS_LOGI("skip adding path to try_umount list as its inode is flagged INODE_STATE_SUS_KSTAT already\n");
 		return;
 	}
@@ -657,8 +743,8 @@ void susfs_auto_add_try_umount_for_bind_mount(struct path *path) {
 	}
 
 	dpath = d_path(path, pathname, PAGE_SIZE);
-	if (!dpath) {
-		SUSFS_LOGE("dpath is NULL\n");
+	if (IS_ERR(dpath)) {
+		SUSFS_LOGE("SUSFS[try_umount] d_path failed: %ld\n", PTR_ERR(dpath));
 		goto out_free_pathname;
 	}
 
@@ -668,45 +754,45 @@ void susfs_auto_add_try_umount_for_bind_mount(struct path *path) {
 	}
 #endif
 
-	list_for_each_entry_safe(cursor, temp, &LH_TRY_UMOUNT_PATH, list) {
-#ifdef CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT
-		if (is_magic_mount_path && strstr(dpath, cursor->info.target_pathname)) {
-			goto out_free_pathname;
-		}
-#endif
-		if (unlikely(!strcmp(dpath, cursor->info.target_pathname))) {
-			SUSFS_LOGE("target_pathname: '%s', ino: %lu, is already created in LH_TRY_UMOUNT_PATH\n",
-							dpath, path->dentry->d_inode->i_ino);
-			goto out_free_pathname;
-		}
-	}
-
 	new_list = kmalloc(sizeof(struct st_susfs_try_umount_list), GFP_KERNEL);
 	if (!new_list) {
-		SUSFS_LOGE("no enough memory\n");
+		SUSFS_LOGE("SUSFS[try_umount] no enough memory\n");
 		goto out_free_pathname;
 	}
 
-#ifdef CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT
-	if (is_magic_mount_path) {
-		strncpy(new_list->info.target_pathname, dpath + strlen(MAGIC_MOUNT_WORKDIR), SUSFS_MAX_LEN_PATHNAME-1);
-		goto out_add_to_list;
-	}
-#endif
-	strncpy(new_list->info.target_pathname, dpath, SUSFS_MAX_LEN_PATHNAME-1);
-
-#ifdef CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT
-out_add_to_list:
-#endif
-
+	#ifdef CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT
+	if (is_magic_mount_path)
+		strlcpy(new_list->info.target_pathname,
+			dpath + strlen(MAGIC_MOUNT_WORKDIR),
+			sizeof(new_list->info.target_pathname));
+	else
+	#endif
+		strlcpy(new_list->info.target_pathname, dpath,
+			sizeof(new_list->info.target_pathname));
 	new_list->info.mnt_mode = TRY_UMOUNT_DETACH;
-
 	INIT_LIST_HEAD(&new_list->list);
-	spin_lock(&susfs_spin_lock);
+
+	mutex_lock(&susfs_try_umount_lock);
+	list_for_each_entry(cursor, &LH_TRY_UMOUNT_PATH, list) {
+#ifdef CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT
+		if (is_magic_mount_path && strstr(dpath, cursor->info.target_pathname))
+			goto out_duplicate;
+#endif
+		if (unlikely(!strcmp(dpath, cursor->info.target_pathname))) {
+			goto out_duplicate;
+		}
+	}
 	list_add_tail(&new_list->list, &LH_TRY_UMOUNT_PATH);
-	spin_unlock(&susfs_spin_lock);
-	SUSFS_LOGI("target_pathname: '%s', ino: %lu, mnt_mode: %d, is successfully added to LH_TRY_UMOUNT_PATH\n",
-					new_list->info.target_pathname, path->dentry->d_inode->i_ino, new_list->info.mnt_mode);
+	mutex_unlock(&susfs_try_umount_lock);
+	SUSFS_LOGI("SUSFS[auto_bind] SUSFS[try_umount] target_pathname: '%s', mnt_mode: %d, added\n",
+					new_list->info.target_pathname, new_list->info.mnt_mode);
+	kfree(pathname);
+	return;
+
+out_duplicate:
+	mutex_unlock(&susfs_try_umount_lock);
+	SUSFS_LOGE("SUSFS[try_umount] target_pathname: '%s' already exists\n", dpath);
+	kfree(new_list);
 out_free_pathname:
 	kfree(pathname);
 }
@@ -721,12 +807,14 @@ static void susfs_my_uname_init(void) {
 	memset(&my_uname, 0, sizeof(my_uname));
 }
 
-int susfs_set_uname(struct st_susfs_uname* __user user_info) {
+int susfs_set_uname(void __user **arg) {
 	struct st_susfs_uname info;
+	void __user *user_info = *arg;
+	int err = 0;
 
 	if (copy_from_user(&info, user_info, sizeof(struct st_susfs_uname))) {
-		SUSFS_LOGE("failed copying from userspace.\n");
-		return 1;
+		SUSFS_LOGE("SUSFS[uname] failed copying from userspace\n");
+		return -EFAULT;
 	}
 
 	spin_lock(&susfs_uname_spin_lock);
@@ -741,16 +829,26 @@ int susfs_set_uname(struct st_susfs_uname* __user user_info) {
 		strncpy(my_uname.version, info.version, __NEW_UTS_LEN);
 	}
 	spin_unlock(&susfs_uname_spin_lock);
-	SUSFS_LOGI("setting spoofed release: '%s', version: '%s'\n",
+	SUSFS_LOGI("SUSFS[uname] setting spoofed release: '%s', version: '%s'\n",
 				my_uname.release, my_uname.version);
-	return 0;
+
+	if (copy_to_user(&((struct st_susfs_uname __user *)user_info)->err,
+			 &err, sizeof(err)))
+		return -EFAULT;
+	return err;
 }
 
 void susfs_spoof_uname(struct new_utsname* tmp) {
-	if (unlikely(my_uname.release[0] == '\0' || spin_is_locked(&susfs_uname_spin_lock)))
+	unsigned long flags;
+
+	spin_lock_irqsave(&susfs_uname_spin_lock, flags);
+	if (unlikely(my_uname.release[0] == '\0')) {
+		spin_unlock_irqrestore(&susfs_uname_spin_lock, flags);
 		return;
+	}
 	strncpy(tmp->release, my_uname.release, __NEW_UTS_LEN);
 	strncpy(tmp->version, my_uname.version, __NEW_UTS_LEN);
+	spin_unlock_irqrestore(&susfs_uname_spin_lock, flags);
 }
 #endif // #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
 
@@ -771,41 +869,67 @@ void susfs_set_log(bool enabled) {
 /* spoof_cmdline_or_bootconfig */
 #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
 static char *fake_cmdline_or_bootconfig = NULL;
-int susfs_set_cmdline_or_bootconfig(char* __user user_fake_cmdline_or_bootconfig) {
-	int res;
+static DEFINE_MUTEX(susfs_cmdline_mutex);
+int susfs_set_cmdline_or_bootconfig(void __user **arg) {
+	struct st_susfs_spoof_cmdline_or_bootconfig *info;
+	void __user *user_info = *arg;
+	char *new_cmdline;
+	int ret;
 
-	if (!fake_cmdline_or_bootconfig) {
-		// 4096 is enough I guess
-		fake_cmdline_or_bootconfig = kmalloc(SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE, GFP_KERNEL);
-		if (!fake_cmdline_or_bootconfig) {
-			SUSFS_LOGE("no enough memory\n");
-			return -ENOMEM;
-		}
+	info = kzalloc(sizeof(*info), GFP_KERNEL);
+	if (!info) {
+		SUSFS_LOGE("SUSFS[cmdline] unable to allocate ABI buffer\n");
+		return -ENOMEM;
 	}
 
-	spin_lock(&susfs_spin_lock);
-	memset(fake_cmdline_or_bootconfig, 0, SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE);
-	res = strncpy_from_user(fake_cmdline_or_bootconfig, user_fake_cmdline_or_bootconfig, SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE-1);
-	spin_unlock(&susfs_spin_lock);
-
-	if (res > 0) {
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6,1,0)
-		SUSFS_LOGI("fake_cmdline_or_bootconfig is set, length of string: %lu\n", strlen(fake_cmdline_or_bootconfig));
-#else
-		SUSFS_LOGI("fake_cmdline_or_bootconfig is set, length of string: %u\n", strlen(fake_cmdline_or_bootconfig));
-#endif
-		return 0;
+	if (copy_from_user(info, user_info, sizeof(*info))) {
+		SUSFS_LOGE("SUSFS[cmdline] failed copying from userspace\n");
+		kfree(info);
+		return -EFAULT;
 	}
-	SUSFS_LOGI("failed setting fake_cmdline_or_bootconfig\n");
-	return res;
+
+	new_cmdline = kmemdup(info->fake_cmdline_or_bootconfig,
+				      sizeof(info->fake_cmdline_or_bootconfig), GFP_KERNEL);
+	if (!new_cmdline) {
+		SUSFS_LOGE("SUSFS[cmdline] unable to allocate fake cmdline buffer\n");
+		kfree(info);
+		return -ENOMEM;
+	}
+	new_cmdline[SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE - 1] = '\0';
+
+	mutex_lock(&susfs_cmdline_mutex);
+	kfree(fake_cmdline_or_bootconfig);
+	fake_cmdline_or_bootconfig = new_cmdline;
+	mutex_unlock(&susfs_cmdline_mutex);
+
+	SUSFS_LOGI("SUSFS[cmdline] fake cmdline buffer installed, length=%zu\n",
+			strnlen(new_cmdline, SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE));
+	info->err = 0;
+	ret = copy_to_user(user_info, info, sizeof(*info)) ? -EFAULT : 0;
+	if (ret)
+		SUSFS_LOGE("SUSFS[cmdline] failed copying result to userspace\n");
+	kfree(info);
+	return ret;
 }
 
 int susfs_spoof_cmdline_or_bootconfig(struct seq_file *m) {
-	if (fake_cmdline_or_bootconfig != NULL) {
-		seq_puts(m, fake_cmdline_or_bootconfig);
-		return 0;
+	size_t len;
+
+	mutex_lock(&susfs_cmdline_mutex);
+	if (fake_cmdline_or_bootconfig == NULL) {
+		mutex_unlock(&susfs_cmdline_mutex);
+		return 1;
 	}
-	return 1;
+
+	len = strnlen(fake_cmdline_or_bootconfig,
+			SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE);
+	while (len > 0 && (fake_cmdline_or_bootconfig[len - 1] == '\n' ||
+				   fake_cmdline_or_bootconfig[len - 1] == '\r'))
+		len--;
+	seq_write(m, fake_cmdline_or_bootconfig, len);
+	seq_putc(m, '\n');
+	mutex_unlock(&susfs_cmdline_mutex);
+	return 0;
 }
 #endif
 
@@ -973,7 +1097,7 @@ void susfs_init(void) {
 	spin_lock_init(&susfs_uname_spin_lock);
 	susfs_my_uname_init();
 #endif
-	SUSFS_LOGI("susfs is initialized! version: " SUSFS_VERSION " \n");
+	SUSFS_LOGI("SUSFS[init] susfs is initialized! version: " SUSFS_VERSION "\n");
 }
 
 /*
@@ -1139,10 +1263,43 @@ int susfs_get_enabled_features(void __user **arg)
 	len += scnprintf(info->enabled_features + len,
 			 sizeof(info->enabled_features) - len, "SUS_MOUNT\n");
 	#endif
-	#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
 	len += scnprintf(info->enabled_features + len,
 			 sizeof(info->enabled_features) - len, "SUS_KSTAT\n");
-	#endif
+#endif
+#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
+	len += scnprintf(info->enabled_features + len,
+			 sizeof(info->enabled_features) - len, "SPOOF_UNAME\n");
+#endif
+#ifdef CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
+	len += scnprintf(info->enabled_features + len,
+			 sizeof(info->enabled_features) - len,
+			 "HIDE_KSU_SUSFS_SYMBOLS\n");
+#endif
+#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+	len += scnprintf(info->enabled_features + len,
+			 sizeof(info->enabled_features) - len,
+			 "SPOOF_CMDLINE_OR_BOOTCONFIG\n");
+#endif
+#ifdef CONFIG_KSU_SUSFS_TRY_UMOUNT
+	len += scnprintf(info->enabled_features + len,
+			 sizeof(info->enabled_features) - len, "TRY_UMOUNT\n");
+#endif
+#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT
+	len += scnprintf(info->enabled_features + len,
+			 sizeof(info->enabled_features) - len,
+			 "AUTO_ADD_SUS_KSU_DEFAULT_MOUNT\n");
+#endif
+#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT
+	len += scnprintf(info->enabled_features + len,
+			 sizeof(info->enabled_features) - len,
+			 "AUTO_ADD_SUS_BIND_MOUNT\n");
+#endif
+#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT
+	len += scnprintf(info->enabled_features + len,
+			 sizeof(info->enabled_features) - len,
+			 "AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT\n");
+#endif
 #ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
 	len += scnprintf(info->enabled_features + len,
 			 sizeof(info->enabled_features) - len, "ENABLE_LOG\n");

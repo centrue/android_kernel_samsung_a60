@@ -26,6 +26,28 @@
 #include <linux/filter.h>
 #include <linux/compiler.h>
 
+#ifdef CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
+#include <linux/string.h>
+
+static bool susfs_symbol_is_hidden(const char *name)
+{
+	static const char *const prefixes[] = {
+		"ksu_", "__ksu_", "susfs_", "ksud", "is_ksu_",
+		"is_manager_", "escape_to_", "setup_selinux", "track_throne",
+		"on_post_fs_data", "try_umount", "kernelsu",
+		"__initcall__kmod_kernelsu", "apply_kernelsu", "handle_sepolicy",
+		"getenforce", "setenforce", "is_zygote",
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(prefixes); i++) {
+		if (!strncmp(name, prefixes[i], strlen(prefixes[i])))
+			return true;
+	}
+	return false;
+}
+#endif
+
 #include <asm/sections.h>
 
 #include <linux/sec_debug.h>
@@ -672,6 +694,13 @@ static int s_show(struct seq_file *m, void *p)
 	/* Some debugging symbols have no name.  Ignore them. */
 	if (!iter->name[0])
 		return 0;
+
+#ifdef CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
+	if (susfs_symbol_is_hidden(iter->name)) {
+		pr_info_once("SUSFS[symbols] /proc/kallsyms filtering is active\n");
+		return 0;
+	}
+#endif
 
 	if (iter->module_name[0]) {
 		char type;
